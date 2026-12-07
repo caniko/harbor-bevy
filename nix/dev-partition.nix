@@ -92,6 +92,11 @@
         steamAppId = 12345;
         playPackage = "org.example.demo";
         playAgeHashDomain = "demo-age-v1";
+        detritusProject = "test-project";
+        diagnosticsNamespace = "test-game";
+        detritusPurgeUrl = "http://127.0.0.1:4444/v1/admin/purge-source";
+        repurgeOnStart = true;
+        clientIpHeader = "X-Forwarded-For";
         tokenHmacKeyFile = "/run/secrets/hmac";
         detritusTokenFile = "/run/secrets/upstream";
         playIntegrityServiceAccountFile = "/run/secrets/play";
@@ -171,6 +176,12 @@
       assert !(lib.elem 4001 fixtureOS.config.networking.firewall.allowedTCPPorts);
       assert lib.hasInfix ''"--play-package" "org.example.demo"'' broker.serviceConfig.ExecStart;
       assert lib.hasInfix ''"--play-age-hash-domain" "demo-age-v1"'' broker.serviceConfig.ExecStart;
+      assert lib.hasInfix ''"--detritus-project" "test-project"'' broker.serviceConfig.ExecStart;
+      assert lib.hasInfix ''"--diagnostics-namespace" "test-game"'' broker.serviceConfig.ExecStart;
+      assert lib.hasInfix ''"--detritus-purge-url" "http://127.0.0.1:4444/v1/admin/purge-source"'' broker.serviceConfig.ExecStart;
+      assert lib.hasInfix ''"--repurge-on-start"'' broker.serviceConfig.ExecStart;
+      assert lib.hasInfix ''"--client-ip-header" "X-Forwarded-For"'' broker.serviceConfig.ExecStart;
+      assert broker.environment.DETRITUS_TOKEN_FILE == "%d/detritus-token";
       assert broker.environment.TOKEN_HMAC_KEY_FILE == "%d/token-hmac-key";
       assert broker.environment.PLAY_INTEGRITY_SERVICE_ACCOUNT_FILE == "%d/play-integrity-service-account";
       assert !(broker.environment ? STEAM_WEB_API_KEY_FILE);

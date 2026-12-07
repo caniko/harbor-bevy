@@ -8,6 +8,9 @@ repository.workspace = true
 publish = false
 description = "Equal-peer session networking for Veritasium Bevy"
 
+[features]
+webrtc = ["thespan/webrtc", "thespan_bevy/webrtc"]
+
 [dependencies]
 bevy = { workspace = true, features = ["std", "bevy_log", "bevy_state"] }
 bevy_replicated = { package = "veritasium_replicated", path = "../replicated", version = "0.1.0" }

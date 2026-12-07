@@ -1,7 +1,7 @@
 //! Internet transport: TCP + QUIC, with Circuit Relay v2 client and
 //! dcutr (NAT hole punching) enabled.
 //!
-//! Sibling of [`super::lan`] / [`super::webrtc`] / [`super::steam`]. Same
+//! Sibling of the LAN, WebRTC Direct, and Steam transports. Same
 //! `ThespanBehaviour` actor framework on top, different carrier underneath.
 //!
 //! Where this transport differs:

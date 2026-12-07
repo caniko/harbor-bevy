@@ -1,16 +1,20 @@
 //! `attestation-broker` binary (feature `bin`).
 //!
-//! HTTP/1.1 server over Hyper and Tokio.
+//! HTTP/1.1 broker ingress, with Detritus HTTP and OTLP gRPC upstreams.
 
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use attestation_broker::{
-    AttestedGrant, Broker, BrokerConfig, BrokerError, FileDeletionQueue, FileReportSink,
-    GooglePlayIntegrity, HttpReply, SecretStore, ServiceAccount,
+    AttestedGrant, Broker, BrokerConfig, BrokerError, DELETION_QUEUE_FILENAME, DELETION_TICK_SECS,
+    DeletionQueue, DiagnosticEnvelope, DiagnosticKind, FileReportSink, GooglePlayIntegrity,
+    HttpReply, SecretStore, ServiceAccount, run_deletion_tick,
 };
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use clap::Parser;
+use diagnostics_policy::DeleteRequest;
 use platform_attestation::{AgeRangeSource, AttestationPolicy, InstantSource as _, SteamTicket};
 
 #[derive(Parser)]
@@ -25,8 +29,21 @@ struct Args {
     play_age_hash_domain: String,
     #[arg(long, default_value_t = 900)]
     token_ttl_secs: u64,
+    /// Base URL of the Detritus listener (HTTP and gRPC).
     #[arg(long)]
     detritus_url: String,
+    /// Project to stamp on diagnostic uploads and target for purges.
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    detritus_project: String,
+    /// Client-matching prefix for the diagnostic deletion and source-ID domains.
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    diagnostics_namespace: String,
+    /// Defaults to <detritus-url>/v1/admin/purge-source.
+    #[arg(long)]
+    detritus_purge_url: Option<String>,
+    /// Re-arm all retained deletions on every startup while this flag is set.
+    #[arg(long)]
+    repurge_on_start: bool,
     #[arg(long, default_value = "./broker-data")]
     data_dir: String,
     /// Age Signals sources (comma-separated TIER_A..TIER_D) that may prove
@@ -139,30 +156,126 @@ impl attestation_broker::SteamWebApi for ReqwestSteamApi {
 
 struct ReqwestDetritus {
     client: reqwest::Client,
+    grpc: reqwest::Client,
     url: String,
+    purge_url: String,
+    project: Arc<str>,
     bearer: String,
 }
 
 impl attestation_broker::DetritusClient for ReqwestDetritus {
-    fn forward(&self, payload: &[u8]) -> Result<(), BrokerError> {
-        let payload = payload.to_vec();
+    fn forward(&self, envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
-                let response = self
-                    .client
-                    .post(&self.url)
-                    .bearer_auth(&self.bearer)
-                    .body(payload)
-                    .send()
-                    .await
-                    .map_err(|_| BrokerError::Upstream("detritus forward failed".into()))?;
-                if response.status().is_success() {
-                    Ok(())
-                } else {
-                    Err(BrokerError::Upstream("detritus forward refused".into()))
+                match envelope {
+                    DiagnosticEnvelope::OtlpLogs(payload) => self.forward_logs(&payload).await,
+                    DiagnosticEnvelope::Crash { content_type, body } => {
+                        self.forward_crash(content_type, body).await
+                    }
                 }
             })
         })
+    }
+
+    fn purge(&self, handle: uuid::Uuid) -> Result<(), BrokerError> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let request = serde_json::json!({
+                    "project": self.project.as_ref(),
+                    "install_id": handle.to_string(),
+                });
+                let response = self
+                    .client
+                    .post(&self.purge_url)
+                    .bearer_auth(&self.bearer)
+                    .header("content-type", "application/json")
+                    .body(request.to_string())
+                    .send()
+                    .await
+                    .map_err(|_| BrokerError::Upstream("detritus purge request failed".into()))?;
+                if response.status() == reqwest::StatusCode::OK {
+                    Ok(())
+                } else {
+                    Err(BrokerError::Upstream(format!(
+                        "detritus purge returned {}",
+                        response.status().as_u16()
+                    )))
+                }
+            })
+        })
+    }
+}
+
+impl ReqwestDetritus {
+    async fn forward_crash(&self, content_type: String, body: Vec<u8>) -> Result<(), BrokerError> {
+        let response = self
+            .client
+            .post(format!("{}/v1/crashes", self.url))
+            .bearer_auth(&self.bearer)
+            .header("content-type", content_type)
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| BrokerError::Upstream("detritus crash forward failed".into()))?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(BrokerError::Upstream(
+                "detritus crash forward refused".into(),
+            ))
+        }
+    }
+
+    async fn forward_logs(&self, payload: &[u8]) -> Result<(), BrokerError> {
+        use http_body_util::BodyExt as _;
+        const EXPORT: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+        let failed = || BrokerError::Upstream("detritus log export failed".into());
+        // gRPC unary message: one compression byte, u32 big-endian length.
+        let len = u32::try_from(payload.len()).map_err(|_| failed())?;
+        let mut frame = Vec::with_capacity(payload.len() + 5);
+        frame.push(0);
+        frame.extend_from_slice(&len.to_be_bytes());
+        frame.extend_from_slice(payload);
+        let response = self
+            .grpc
+            .post(format!("{}{EXPORT}", self.url))
+            .bearer_auth(&self.bearer)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .header("x-protocol-version", "1")
+            .body(frame)
+            .send()
+            .await
+            .map_err(|_| failed())?;
+        if response.status() != reqwest::StatusCode::OK
+            || !response
+                .headers()
+                .get("content-type")
+                .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"))
+        {
+            return Err(failed());
+        }
+        let response: http::Response<reqwest::Body> = response.into();
+        let (headers, mut body) = response.into_parts();
+        let mut grpc_status = headers.headers.get("grpc-status").cloned();
+        let mut bytes = 0;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| failed())?;
+            if let Some(data) = frame.data_ref() {
+                bytes += data.len();
+                if bytes > 64 * 1024 {
+                    return Err(failed());
+                }
+            }
+            if let Some(trailers) = frame.trailers_ref() {
+                grpc_status = trailers.get("grpc-status").cloned();
+            }
+        }
+        if grpc_status.is_some_and(|status| status == "0") {
+            Ok(())
+        } else {
+            Err(failed())
+        }
     }
 }
 
@@ -225,6 +338,7 @@ fn play_client(client: &reqwest::Client) -> Option<GooglePlayIntegrity<ReqwestHt
 }
 
 type SharedBroker = Arc<tokio::sync::Mutex<Broker<Option<ReqwestSteamApi>, ReqwestDetritus>>>;
+type SharedDeletionQueue = Arc<Mutex<DeletionQueue>>;
 
 fn error_body(err: BrokerError) -> (u16, serde_json::Value) {
     (
@@ -254,6 +368,8 @@ fn parse_report(value: &serde_json::Value) -> Option<trust_safety::SignedReport>
 
 /// Request body cap: bounded before parsing, rejected (not truncated).
 const MAX_BODY_BYTES: usize = 1_048_576;
+/// Includes the JSON wrapper and base64 expansion of the binary crash payload.
+const MAX_FORWARD_BODY_BYTES: usize = 16 * MAX_BODY_BYTES;
 /// Per-connection deadline: slow readers cannot hold slots forever.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Concurrent connection bound: excess connections are dropped at accept.
@@ -283,7 +399,7 @@ fn client_ip(peer: IpAddr, forwarded: Option<&str>) -> IpAddr {
 async fn route(
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
-    queue: Arc<tokio::sync::Mutex<FileDeletionQueue>>,
+    queue: SharedDeletionQueue,
     caller: IpAddr,
     method: &str,
     path: &str,
@@ -295,13 +411,19 @@ async fn route(
     if method != "POST" {
         return (404, serde_json::json!({"error": "not found"}));
     }
+    let now = platform_attestation::SystemClock;
+    if path == "/v1/deletion"
+        && let Err(err) = broker.lock().await.admit_deletion(caller, &now)
+    {
+        return error_body(err);
+    }
     let body: serde_json::Value = match serde_json::from_str(body) {
         Ok(body) => body,
         Err(_) => {
             return error_body(BrokerError::Malformed("body is not json".into()));
         }
     };
-    let now = platform_attestation::SystemClock;
+    let field = |name: &str| body.get(name).and_then(|value| value.as_str());
     match path {
         "/v1/attest/steam" => {
             let Some(bytes) = body
@@ -329,7 +451,6 @@ async fn route(
             }
         }
         "/v1/attest/play" => {
-            let field = |name: &str| body.get(name).and_then(|v| v.as_str());
             let (Some(token), Some(claim), Some(nonce)) =
                 (field("token"), field("claim"), field("nonce"))
             else {
@@ -365,42 +486,68 @@ async fn route(
             }
         }
         "/v1/deletion" => {
-            let Some(token) = body.get("token").and_then(|v| v.as_str()) else {
-                return error_body(BrokerError::Malformed("token required".into()));
+            let (Some(token), Some(install_pub), Some(requested_at), Some(signature)) = (
+                field("token"),
+                field("install_pub").and_then(decode_fixed),
+                body.get("requested_at").and_then(serde_json::Value::as_u64),
+                field("signature").and_then(decode_fixed),
+            ) else {
+                return error_body(BrokerError::Malformed(
+                    "token, 32-byte install_pub, requested_at and 64-byte signature required"
+                        .into(),
+                ));
             };
-            let request = diagnostics_policy::DeleteRequest {
-                now: std::time::SystemTime::now(),
+            let request = DeleteRequest {
+                install_pub,
+                requested_at,
             };
             let broker = broker.lock().await;
-            let mut queue = queue.lock().await;
-            match broker.submit_deletion(token, &request, &mut *queue, &now) {
+            match broker.submit_deletion(token, &request, &signature, &queue, &now) {
                 Ok(deadline) => (200, serde_json::json!({"deadline": deadline})),
                 Err(err) => error_body(err),
             }
         }
         "/v1/diagnostics/forward" => {
-            let (Some(token), Some(payload_b64)) = (
-                body.get("token").and_then(|v| v.as_str()),
-                body.get("payload_b64").and_then(|v| v.as_str()),
+            let (Some(token), Some(install_pub), Some(payload_b64)) = (
+                field("token"),
+                field("install_pub").and_then(decode_fixed),
+                field("payload_b64"),
             ) else {
                 return error_body(BrokerError::Malformed(
-                    "token and payload_b64 required".into(),
+                    "token, 32-byte install_pub and payload_b64 required".into(),
                 ));
             };
-            let payload = match base64_decode(payload_b64) {
-                Some(payload) => payload,
-                None => {
+            let kind = match (body.get("kind"), field("kind"), field("content_type")) {
+                (None, _, _) | (_, Some("logs"), _) => DiagnosticKind::Logs,
+                (_, Some("otlp_logs"), _) => DiagnosticKind::OtlpLogs,
+                (_, Some("crash"), Some(content_type)) => DiagnosticKind::Crash { content_type },
+                _ => {
+                    return error_body(BrokerError::Malformed(
+                        "invalid kind or content_type".into(),
+                    ));
+                }
+            };
+            let started = broker.lock().await.begin_diagnostic(
+                token,
+                &install_pub,
+                diagnostics_policy::Consent::Granted,
+                kind,
+                &now,
+            );
+            let pending = match started {
+                Ok(pending) => pending,
+                Err(err) => return error_body(err),
+            };
+            let payload = match STANDARD
+                .decode(payload_b64)
+                .or_else(|_| URL_SAFE_NO_PAD.decode(payload_b64))
+            {
+                Ok(payload) => payload,
+                Err(_) => {
                     return error_body(BrokerError::Malformed("payload_b64 invalid".into()));
                 }
             };
-            let broker = broker.lock().await;
-            match broker.forward_diagnostic(
-                token,
-                &payload,
-                diagnostics_policy::Consent::Granted,
-                diagnostics_policy::Purpose::GameplayLogs,
-                &now,
-            ) {
+            match pending.forward_diagnostic(&queue, payload, &now).await {
                 Ok(()) => (200, serde_json::json!({"ok": true})),
                 Err(err) => error_body(err),
             }
@@ -409,11 +556,11 @@ async fn route(
     }
 }
 
-fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    use base64::Engine as _;
-    base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(input)
-        .ok()
+fn decode_fixed<const N: usize>(input: &str) -> Option<[u8; N]> {
+    if input.len() != N.div_ceil(3) * 4 {
+        return None;
+    }
+    STANDARD.decode(input).ok()?.try_into().ok()
 }
 
 type Body = http_body_util::Full<bytes::Bytes>;
@@ -442,7 +589,7 @@ async fn serve(
     req: hyper::Request<hyper::body::Incoming>,
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
-    queue: Arc<tokio::sync::Mutex<FileDeletionQueue>>,
+    queue: SharedDeletionQueue,
     peer: SocketAddr,
     client_ip_header: Option<Arc<str>>,
 ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
@@ -455,6 +602,11 @@ async fn serve(
         .and_then(|name| req.headers().get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok());
     let caller = client_ip(peer.ip(), forwarded);
+    let body_limit = if method == "POST" && path == "/v1/diagnostics/forward" {
+        MAX_FORWARD_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
     let mut body_bytes = Vec::new();
     let mut body = req.into_body();
     while let Some(frame) = body.frame().await {
@@ -463,20 +615,26 @@ async fn serve(
         };
         if let Some(data) = frame.data_ref() {
             // Reject oversized bodies instead of truncating them.
-            if body_bytes.len() + data.len() > MAX_BODY_BYTES {
+            if body_bytes.len() + data.len() > body_limit {
                 return json_reply(413, serde_json::json!({"error": "body too large"}));
             }
             body_bytes.extend_from_slice(data);
         }
     }
-    let text = String::from_utf8_lossy(&body_bytes);
-    let (status, value) = route(broker, sink, queue, caller, &method, &path, &text).await;
+    let Ok(text) = std::str::from_utf8(&body_bytes) else {
+        return json_reply(400, serde_json::json!({"error": "body is not UTF-8"}));
+    };
+    let (status, value) = route(broker, sink, queue, caller, &method, &path, text).await;
     json_reply(status, value)
 }
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .init();
     let (Ok(steam_api_key), Ok(token_hmac_key), Ok(detritus_bearer)) = (
         env_or_file("STEAM_WEB_API_KEY"),
         secret_bytes("TOKEN_HMAC_KEY"),
@@ -499,13 +657,14 @@ async fn main() -> ExitCode {
         eprintln!("refusing to serve: --play-adult-age-sources takes TIER_A..TIER_D");
         return ExitCode::from(2);
     };
-    let client = match http_client::builder()
-        .connect_timeout(std::time::Duration::from_secs(
-            UPSTREAM_CONNECT_TIMEOUT_SECS,
-        ))
-        .timeout(std::time::Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
-        .build()
-    {
+    let configure_client = |builder: reqwest::ClientBuilder| {
+        builder
+            .connect_timeout(std::time::Duration::from_secs(
+                UPSTREAM_CONNECT_TIMEOUT_SECS,
+            ))
+            .timeout(std::time::Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
+    };
+    let client = match http_client::build(configure_client) {
         Ok(client) => client,
         Err(err) => {
             let err = http_client::error_chain(&err);
@@ -524,9 +683,25 @@ async fn main() -> ExitCode {
         eprintln!("note: STEAM_WEB_API_KEY(_FILE) unset; /v1/attest/steam disabled");
     }
     let play = play_client(&client);
+    let configure_detritus =
+        |builder| configure_client(builder).redirect(reqwest::redirect::Policy::none());
+    let (Ok(client), Ok(grpc)) = (
+        http_client::build(configure_detritus),
+        http_client::build(|builder| configure_detritus(builder).http2_prior_knowledge()),
+    ) else {
+        eprintln!("refusing to serve: Detritus HTTP clients could not be built");
+        return ExitCode::from(2);
+    };
+    let detritus_url = args.detritus_url.trim_end_matches('/');
+    let project: Arc<str> = args.detritus_project.into();
     let detritus = ReqwestDetritus {
         client,
-        url: args.detritus_url.clone(),
+        project: Arc::clone(&project),
+        grpc,
+        url: detritus_url.to_string(),
+        purge_url: args
+            .detritus_purge_url
+            .unwrap_or_else(|| format!("{detritus_url}/v1/admin/purge-source")),
         bearer: match secrets.detritus_bearer() {
             Some(bearer) => bearer,
             None => {
@@ -539,6 +714,8 @@ async fn main() -> ExitCode {
         args.steam_app_id,
         args.detritus_url,
         AttestationPolicy::new(args.play_package, args.play_age_hash_domain),
+        args.diagnostics_namespace,
+        project,
     );
     config.token_ttl_secs = args.token_ttl_secs;
     config.public_bind = args.bind.clone();
@@ -585,19 +762,52 @@ async fn main() -> ExitCode {
             }
         }
     });
-    let queue = Arc::new(tokio::sync::Mutex::new(
-        match FileDeletionQueue::open(data_dir.join("deletions.json")) {
-            Ok(queue) => queue,
-            Err(err) => {
-                eprintln!("refusing to serve: deletion queue unreadable: {err}");
-                return ExitCode::from(2);
+    let mut queue = match DeletionQueue::open(data_dir.join(DELETION_QUEUE_FILENAME)) {
+        Ok(queue) => queue,
+        Err(err) => {
+            eprintln!("refusing to serve: deletion queue unreadable: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.repurge_on_start
+        && let Err(err) = queue.repurge(platform_attestation::SystemClock.now_secs())
+    {
+        eprintln!("refusing to serve: could not re-arm deletion queue: {err}");
+        return ExitCode::from(2);
+    }
+    let queue = Arc::new(Mutex::new(queue));
+    let executor_queue = queue.clone();
+    let executor_detritus = broker.lock().await.detritus_client();
+    let mut executor = tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(DELETION_TICK_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let result = tokio::task::block_in_place(|| {
+                run_deletion_tick(
+                    &executor_queue,
+                    &*executor_detritus,
+                    platform_attestation::SystemClock.now_secs(),
+                )
+            });
+            if let Err(err) = result {
+                tracing::error!(event = "deletion_queue_error", error = %err);
             }
-        },
-    ));
+        }
+    });
     let client_ip_header: Option<Arc<str>> = args.client_ip_header.as_deref().map(Arc::from);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
+        let accepted = tokio::select! {
+            biased;
+            result = &mut executor => {
+                tracing::error!(event = "deletion_executor_stopped", ?result, "deletion executor terminated");
+                return ExitCode::FAILURE;
+            }
+            accepted = listener.accept() => accepted,
+        };
+        let Ok((stream, peer)) = accepted else {
             continue;
         };
         // Shed load instead of queueing unbounded connections.
@@ -629,10 +839,315 @@ async fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::mpsc;
+
+    use hmac::{Hmac, Mac as _};
+    use ring::signature::{Ed25519KeyPair, KeyPair as _};
+    use serde_json::{Value, json};
+    use sha2::Sha256;
+    use wiremock::matchers::{body_json, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("ip literal")
+    }
+
+    const TEST_HMAC_KEY: &[u8] = b"test-hmac-key";
+    const NAMESPACE: &str = "example";
+    const PROJECT: &str = "example-game";
+
+    fn config(url: String) -> BrokerConfig {
+        BrokerConfig::new(
+            1,
+            url,
+            AttestationPolicy::new("com.example.game", "example:play-age:v1"),
+            NAMESPACE,
+            PROJECT,
+        )
+    }
+
+    fn test_token() -> String {
+        let claims = json!({
+            "v": 1, "sub": "test-platform-subject", "exp": u64::MAX, "platform": "play",
+            "protection": "verified_adult", "scopes": ["delete", "diagnostics"]
+        });
+        let encoded = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let mut hmac = Hmac::<Sha256>::new_from_slice(TEST_HMAC_KEY).unwrap();
+        hmac.update(encoded.as_bytes());
+        format!(
+            "{encoded}.{}",
+            URL_SAFE_NO_PAD.encode(hmac.finalize().into_bytes())
+        )
+    }
+
+    fn deletion_body() -> (Value, uuid::Uuid) {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        let request = DeleteRequest {
+            install_pub: key.public_key().as_ref().try_into().unwrap(),
+            requested_at: platform_attestation::SystemClock.now_secs(),
+        };
+        (
+            json!({
+                "token": test_token(),
+                "install_pub": STANDARD.encode(request.install_pub),
+                "requested_at": request.requested_at,
+                "signature": STANDARD.encode(key.sign(&request.canonical_bytes(NAMESPACE))),
+            }),
+            attestation_broker::install::source_handle(NAMESPACE, &request.install_pub),
+        )
+    }
+
+    struct Routes {
+        broker: SharedBroker,
+        sink: Arc<tokio::sync::Mutex<FileReportSink>>,
+        queue: SharedDeletionQueue,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Routes {
+        fn new(url: String) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let secrets = EnvSecrets {
+                steam_api_key: None,
+                token_hmac_key: Some(TEST_HMAC_KEY.to_vec()),
+                detritus_bearer: Some("test-detritus".into()),
+            };
+            let detritus = ReqwestDetritus {
+                client: http_client::client().unwrap(),
+                grpc: http_client::build(reqwest::ClientBuilder::http2_prior_knowledge).unwrap(),
+                purge_url: format!("{url}/v1/admin/purge-source"),
+                url: url.clone(),
+                bearer: "test-detritus".into(),
+                project: PROJECT.into(),
+            };
+            let broker = Broker::new(config(url), &secrets, None, detritus).unwrap();
+            Self {
+                broker: Arc::new(tokio::sync::Mutex::new(broker)),
+                sink: Arc::new(tokio::sync::Mutex::new(
+                    FileReportSink::open(dir.path().join("reports.json")).unwrap(),
+                )),
+                queue: Arc::new(Mutex::new(
+                    DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap(),
+                )),
+                _dir: dir,
+            }
+        }
+
+        async fn post(&self, path: &str, caller: &str, body: &Value) -> (u16, Value) {
+            route(
+                self.broker.clone(),
+                self.sink.clone(),
+                self.queue.clone(),
+                ip(caller),
+                "POST",
+                path,
+                &body.to_string(),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_checks_wire_fields_and_rate_limits_the_callers_prefix() {
+        let routes = Routes::new("http://127.0.0.1:9".into());
+        let (body, _) = deletion_body();
+        let path = "/v1/deletion";
+        let caller = "2001:db8:3:cafe::1";
+        for (field, bad) in [
+            ("install_pub", json!("@".repeat(44))),
+            ("install_pub", json!(STANDARD.encode([0; 31]))),
+            ("signature", json!(STANDARD.encode([0; 63]))),
+            ("signature", json!("@".repeat(88))),
+            ("requested_at", json!(-1)),
+        ] {
+            let mut malformed = body.clone();
+            malformed[field] = bad;
+            assert_eq!(routes.post(path, caller, &malformed).await.0, 400);
+        }
+        let mut invalid = body.clone();
+        invalid["signature"] = json!(STANDARD.encode([0; 64]));
+        assert_eq!(routes.post(path, caller, &invalid).await.0, 403);
+        assert_eq!(routes.post(path, caller, &json!({})).await.0, 400);
+        assert!(routes.queue.lock().unwrap().records().is_empty());
+        for _ in 7..30 {
+            assert_eq!(routes.post(path, caller, &body).await.0, 200);
+        }
+        assert_eq!(routes.post(path, "2001:db8:3:cafe::2", &body).await.0, 429);
+        assert_eq!(routes.post(path, "2001:db8:3:caff::1", &body).await.0, 200);
+        let v4 = "198.51.100.7";
+        for _ in 0..30 {
+            assert_eq!(routes.post(path, v4, &json!({})).await.0, 400);
+        }
+        assert_eq!(routes.post(path, "::ffff:198.51.100.7", &body).await.0, 429);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletion_stays_pending_for_500_and_204_and_finishes_only_for_200() {
+        let server = MockServer::start().await;
+        let routes = Routes::new(server.uri());
+        let (body, handle) = deletion_body();
+        for (status, priority) in [(500, 1), (204, 2), (200, 3)] {
+            Mock::given(method("POST"))
+                .and(path("/v1/admin/purge-source"))
+                .and(header("authorization", "Bearer test-detritus"))
+                .and(body_json(
+                    json!({"project": PROJECT, "install_id": handle.to_string()}),
+                ))
+                .respond_with(ResponseTemplate::new(status))
+                .up_to_n_times(1)
+                .with_priority(priority)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let (status, response) = routes.post("/v1/deletion", "198.51.100.7", &body).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            response["deadline"],
+            body["requested_at"].as_u64().unwrap() + attestation_broker::install::DELETION_SLA_SECS
+        );
+        let detritus = routes.broker.lock().await.detritus_client();
+        let record = || routes.queue.lock().unwrap().records()[&handle];
+        let mut now = record().received_at;
+        for (attempts, backoff) in [(1, 120), (2, 240)] {
+            run_deletion_tick(&routes.queue, &*detritus, now).unwrap();
+            assert_eq!(record().done_at, None);
+            assert_eq!(record().attempts, attempts);
+            assert_eq!(record().next_attempt, now + backoff);
+            now += backoff;
+        }
+        run_deletion_tick(&routes.queue, &*detritus, now).unwrap();
+        assert_eq!(record().done_at, Some(now));
+        let forward = json!({
+            "token": body["token"], "install_pub": body["install_pub"],
+            "payload_b64": URL_SAFE_NO_PAD.encode(br#"{"events":[]}"#)
+        });
+        assert_eq!(
+            routes
+                .post("/v1/diagnostics/forward", "198.51.100.7", &forward)
+                .await
+                .0,
+            410
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn crash_forward_stamps_metadata_and_sends_the_unmodified_binary_parts() {
+        let server = MockServer::start().await;
+        let routes = Routes::new(server.uri());
+        let (deletion, handle) = deletion_body();
+        let ct = "multipart/form-data; boundary=\"test-boundary\"; ignored=client";
+        let head = b"--test-boundary\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n";
+        let tail = b"\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"dump\"; filename=\"dump.dmp\"\r\n\r\n\x00\xff\xaa\r\n--test-boundary\r\nContent-Disposition: form-data; name=\"attach:backtrace\"\r\nContent-Encoding: zstd\r\n\r\n\x11\x00\xff\r\n--test-boundary--\r\n";
+        let mut metadata = json!({"schema_version":1,"source":{
+            "project":"wrong","install_id":"fake","platform":"play","version":"1"
+        }});
+        let payload = [head.as_slice(), metadata.to_string().as_bytes(), tail].concat();
+        metadata["source"]["project"] = json!(PROJECT);
+        metadata["source"]["install_id"] = json!(handle);
+        let expected = [head.as_slice(), metadata.to_string().as_bytes(), tail].concat();
+        Mock::given(method("POST"))
+            .and(path("/v1/crashes"))
+            .and(header("authorization", "Bearer test-detritus"))
+            .and(header(
+                "content-type",
+                "multipart/form-data; boundary=test-boundary",
+            ))
+            .and(wiremock::matchers::body_bytes(expected))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut forward = json!({
+            "token": deletion["token"], "kind":"crash", "content_type":ct,
+            "payload_b64": STANDARD.encode(payload),
+        });
+        let path = "/v1/diagnostics/forward";
+        let caller = "198.51.100.7";
+        assert_eq!(routes.post(path, caller, &forward).await.0, 400);
+        forward["install_pub"] = json!(STANDARD.encode([0; 33]));
+        assert_eq!(routes.post(path, caller, &forward).await.0, 400);
+        forward["install_pub"] = deletion["install_pub"].clone();
+        assert_eq!(routes.post(path, caller, &forward).await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_logs_use_real_grpc_framing_and_require_grpc_success() {
+        use http_body_util::{BodyExt as _, StreamBody};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let routes = Routes::new(format!("http://{}", listener.local_addr().unwrap()));
+        let (deletion, handle) = deletion_body();
+        let server = tokio::spawn(async move {
+            let calls = AtomicUsize::new(0);
+            let service =
+                hyper::service::service_fn(|request: hyper::Request<hyper::body::Incoming>| {
+                    let n = calls.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        assert_eq!(
+                            request.uri().path(),
+                            "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+                        );
+                        assert_eq!(request.version(), http::Version::HTTP_2);
+                        assert_eq!(request.method(), http::Method::POST);
+                        assert_eq!(request.headers()["authorization"], "Bearer test-detritus");
+                        assert_eq!(request.headers()["content-type"], "application/grpc");
+                        assert_eq!(request.headers()["x-protocol-version"], "1");
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let len = u32::from_be_bytes(body[1..5].try_into().unwrap()) as usize;
+                        assert_eq!(body[0], 0);
+                        assert_eq!(len, body.len() - 5);
+                        let handle_text = handle.to_string();
+                        assert!(
+                            body[5..]
+                                .windows(handle_text.len())
+                                .any(|w| w == handle_text.as_bytes())
+                        );
+                        assert!(
+                            body[5..]
+                                .windows(PROJECT.len())
+                                .any(|w| w == PROJECT.as_bytes())
+                        );
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert(
+                            "grpc-status",
+                            if n == 0 { "0" } else { "7" }.parse().unwrap(),
+                        );
+                        let response = StreamBody::new(futures_util::stream::iter([
+                            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                bytes::Bytes::from_static(&[0; 5]),
+                            )),
+                            Ok(hyper::body::Frame::trailers(trailers)),
+                        ]));
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(response)
+                                .unwrap(),
+                        )
+                    }
+                });
+            let (stream, _) = listener.accept().await.unwrap();
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                .await
+                .unwrap();
+        });
+        let forward = json!({
+            "token": deletion["token"], "install_pub": deletion["install_pub"],
+            "payload_b64": URL_SAFE_NO_PAD.encode(br#"{"events":[{"event_type":"launch"}]}"#)
+        });
+        for status in [200, 502] {
+            let actual = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                routes.post("/v1/diagnostics/forward", "198.51.100.7", &forward),
+            )
+            .await
+            .unwrap();
+            assert_eq!(actual.0, status);
+        }
+        server.abort();
     }
 
     #[test]
@@ -681,15 +1196,14 @@ mod tests {
             detritus_bearer: Some("bearer".to_string()),
         };
         let detritus = ReqwestDetritus {
-            client: http_client::builder().build().unwrap(),
+            client: http_client::client().unwrap(),
+            grpc: http_client::build(reqwest::ClientBuilder::http2_prior_knowledge).unwrap(),
             url: "http://127.0.0.1:9".to_string(),
+            purge_url: "http://127.0.0.1:9/v1/admin/purge-source".to_string(),
             bearer: "bearer".to_string(),
+            project: PROJECT.into(),
         };
-        let config = BrokerConfig::new(
-            1,
-            "http://127.0.0.1:9".to_string(),
-            AttestationPolicy::new("com.example.game", "example:play-age:v1"),
-        );
+        let config = config("http://127.0.0.1:9".into());
         let broker = Broker::new(config, &secrets, None::<ReqwestSteamApi>, detritus)
             .expect("secrets complete")
             .with_play(StalledGoogle {
@@ -697,12 +1211,12 @@ mod tests {
                 release: Mutex::new(release_rx),
             });
         let broker: SharedBroker = Arc::new(tokio::sync::Mutex::new(broker));
-        let dir = std::env::temp_dir().join(format!("broker_stall_{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
         let sink = Arc::new(tokio::sync::Mutex::new(
-            FileReportSink::open(dir.join("reports.json")).expect("empty sink"),
+            FileReportSink::open(dir.path().join("reports.json")).expect("empty sink"),
         ));
-        let queue = Arc::new(tokio::sync::Mutex::new(
-            FileDeletionQueue::open(dir.join("deletions.json")).expect("empty queue"),
+        let queue = Arc::new(Mutex::new(
+            DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).expect("empty queue"),
         ));
         let call = |path: &'static str, body: String| {
             let (broker, sink, queue) = (broker.clone(), sink.clone(), queue.clone());
@@ -730,6 +1244,5 @@ mod tests {
         release_tx.send(()).expect("release decode");
         let (status, _) = attest.await.expect("attest task");
         assert_eq!(status, 502);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

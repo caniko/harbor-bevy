@@ -19,6 +19,5 @@ rustls = { version = "0.23", default-features = false, features = [
   "tls12",
 ] }
 
-# reqwest's platform verifier needs JNI setup on Android; trust bundled roots.
-[target.'cfg(target_os = "android")'.dependencies]
+# For Android and platforms where the native trust store cannot be loaded.
 webpki-root-certs = "1"

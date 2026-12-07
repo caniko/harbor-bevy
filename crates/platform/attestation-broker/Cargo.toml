@@ -14,7 +14,15 @@ workspace = true
 platform-attestation = { path = "../platform-attestation", version = "0.1.0" }
 trust-safety = { path = "../trust-safety", version = "0.1.0" }
 diagnostics-policy = { path = "../diagnostics-policy", version = "0.1.0" }
-serde_json = { workspace = true }
+serde_json.workspace = true
+serde.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+tracing.workspace = true
+tempfile = "3"
+prost = "0.14"
+multer = "3.1"
+futures-util = { version = "0.3", default-features = false }
+bytes = "1"
 base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
@@ -28,6 +36,7 @@ optional = true
 
 [dependencies.reqwest]
 workspace = true
+features = ["http2"]
 optional = true
 
 [dependencies.http-client]
@@ -42,7 +51,7 @@ optional = true
 
 [dependencies.hyper]
 version = "1"
-features = ["server", "http1"]
+features = ["server", "http1", "http2"]
 optional = true
 
 [dependencies.hyper-util]
@@ -58,9 +67,13 @@ optional = true
 version = "1"
 optional = true
 
-[dependencies.bytes]
-version = "1"
+[dependencies.tracing-subscriber]
+version = "0.3"
 optional = true
+
+[dev-dependencies]
+wiremock = "0.6"
+tokio = { workspace = true, features = ["macros", "rt"] }
 
 [features]
 bin = [
@@ -72,7 +85,7 @@ bin = [
   "dep:hyper-util",
   "dep:http-body-util",
   "dep:http",
-  "dep:bytes",
+  "dep:tracing-subscriber",
 ]
 
 [[bin]]

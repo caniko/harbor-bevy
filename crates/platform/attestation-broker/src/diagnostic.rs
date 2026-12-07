@@ -1,0 +1,516 @@
+use bytes::Bytes;
+use platform_attestation::InstantSource;
+use prost::Message;
+use serde::de::{self, Deserialize, Deserializer, Visitor};
+use serde_json::Value;
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
+
+use crate::{BrokerError, DeletionQueue, DetritusClient};
+
+#[derive(Clone, Copy)]
+pub enum DiagnosticKind<'a> {
+    Logs,
+    OtlpLogs,
+    Crash { content_type: &'a str },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiagnosticEnvelope {
+    /// Unframed OTLP `ExportLogsServiceRequest` protobuf.
+    OtlpLogs(Vec<u8>),
+    Crash {
+        content_type: String,
+        body: Vec<u8>,
+    },
+}
+
+/// Authorized upload; no token, install public key, or broker lock is needed
+/// past this point.
+pub struct PendingDiagnostic<'a, D> {
+    pub(crate) detritus: Arc<D>,
+    pub(crate) handle: Uuid,
+    pub(crate) platform: &'static str,
+    pub(crate) project: Arc<str>,
+    pub(crate) kind: DiagnosticKind<'a>,
+}
+
+impl<D: DetritusClient> PendingDiagnostic<'_, D> {
+    pub async fn forward_diagnostic(
+        self,
+        queue: &Mutex<DeletionQueue>,
+        payload: Vec<u8>,
+        clock: &impl InstantSource,
+    ) -> Result<(), BrokerError> {
+        let lock = || queue.lock().map_err(|_| BrokerError::Storage);
+        lock()?.check_forward(self.handle)?;
+        let envelope = match self.kind {
+            DiagnosticKind::Logs | DiagnosticKind::OtlpLogs => {
+                DiagnosticEnvelope::OtlpLogs(rewrite_logs(
+                    self.kind,
+                    &payload,
+                    self.handle,
+                    self.platform,
+                    &self.project,
+                )?)
+            }
+            DiagnosticKind::Crash { content_type } => {
+                rewrite_crash(payload.into(), content_type, self.handle, &self.project).await?
+            }
+        };
+
+        lock()?.start_forward(self.handle)?;
+        let forwarded = self.detritus.forward(envelope);
+        // An upstream error can also follow a partial write; re-arm either way.
+        lock()?.finish_forward(self.handle, clock.now_secs())?;
+        forwarded
+    }
+}
+
+// Wire-compatible subset of the OTLP v1 messages used by Detritus. Keep
+// uninterpreted nested messages as bytes so scopes, logs, and AnyValues
+// survive the resource rewrite without duplicating the OTLP schema.
+#[derive(Clone, PartialEq, Message)]
+struct ExportLogsServiceRequest {
+    #[prost(message, repeated, tag = "1")]
+    resource_logs: Vec<ResourceLogs>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ResourceLogs {
+    #[prost(message, optional, tag = "1")]
+    resource: Option<Resource>,
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    scope_logs: Vec<Vec<u8>>,
+    #[prost(string, tag = "3")]
+    schema_url: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Resource {
+    #[prost(message, repeated, tag = "1")]
+    attributes: Vec<KeyValue>,
+    #[prost(uint32, tag = "2")]
+    dropped_attributes_count: u32,
+    #[prost(bytes = "vec", repeated, tag = "3")]
+    entity_refs: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct KeyValue {
+    #[prost(string, tag = "1")]
+    key: String,
+    #[prost(bytes = "vec", optional, tag = "2")]
+    value: Option<Vec<u8>>,
+}
+
+impl KeyValue {
+    fn string(key: &str, value: String) -> Self {
+        Self {
+            key: key.to_string(),
+            value: Some(StringValue { value }.encode_to_vec()),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct StringValue {
+    #[prost(string, tag = "1")]
+    value: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ScopeLogs {
+    #[prost(message, repeated, tag = "2")]
+    log_records: Vec<LogRecord>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct LogRecord {
+    #[prost(message, optional, tag = "5")]
+    body: Option<StringValue>,
+    #[prost(string, tag = "12")]
+    event_name: String,
+}
+
+fn rewrite_logs(
+    kind: DiagnosticKind<'_>,
+    payload: &[u8],
+    handle: Uuid,
+    platform: &str,
+    project: &str,
+) -> Result<Vec<u8>, BrokerError> {
+    let mut export = if matches!(kind, DiagnosticKind::OtlpLogs) {
+        ExportLogsServiceRequest::decode(payload)
+            .map_err(|_| BrokerError::Malformed("invalid OTLP log payload".into()))?
+    } else {
+        #[derive(serde::Deserialize)]
+        struct Batch {
+            events: Vec<serde_json::Value>,
+        }
+        let batch: Batch = serde_json::from_slice(payload)
+            .map_err(|_| BrokerError::Malformed("invalid telemetry events".into()))?;
+        let scope = ScopeLogs {
+            log_records: batch
+                .events
+                .into_iter()
+                .map(|event| LogRecord {
+                    event_name: event
+                        .get("event_type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    body: Some(StringValue {
+                        value: event.to_string(),
+                    }),
+                })
+                .collect(),
+        };
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![scope.encode_to_vec()],
+                ..Default::default()
+            }],
+        }
+    };
+    let install_id = handle.to_string();
+    for resource_logs in &mut export.resource_logs {
+        let attrs = &mut resource_logs
+            .resource
+            .get_or_insert_with(Resource::default)
+            .attributes;
+        attrs.retain(|attr| !matches!(attr.key.as_str(), "source.project" | "source.install_id"));
+        attrs.extend([
+            KeyValue::string("source.project", project.to_string()),
+            KeyValue::string("source.install_id", install_id.clone()),
+        ]);
+        // Detritus requires both strings. The legacy JSON events carry no
+        // build version; keep the real version whenever OTLP provides one.
+        for (key, default) in [("source.platform", platform), ("source.version", "unknown")] {
+            if !attrs.iter().any(|attr| attr.key == key) {
+                attrs.push(KeyValue::string(key, default.to_string()));
+            }
+        }
+    }
+    Ok(export.encode_to_vec())
+}
+
+// Unlike Value's default deserializer, reject duplicate object keys at every
+// level so the broker and upstream never disagree on what metadata was sent.
+struct CrashJson(Value);
+
+impl<'de> Deserialize<'de> for CrashJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct UniqueKeys;
+        impl<'de> Visitor<'de> for UniqueKeys {
+            type Value = CrashJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("JSON without duplicate object keys")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut object = serde_json::Map::new();
+                while let Some((key, CrashJson(value))) = input.next_entry()? {
+                    if object.insert(key, value).is_some() {
+                        return Err(de::Error::custom("duplicate crash metadata key"));
+                    }
+                }
+                Ok(CrashJson(Value::Object(object)))
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut input: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut array = Vec::new();
+                while let Some(CrashJson(value)) = input.next_element()? {
+                    array.push(value);
+                }
+                Ok(CrashJson(Value::Array(array)))
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(CrashJson(Value::Null))
+            }
+
+            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(CrashJson(value.into()))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(CrashJson(value.into()))
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(CrashJson(value.into()))
+            }
+
+            fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(CrashJson(value.into()))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(CrashJson(value.into()))
+            }
+        }
+        deserializer.deserialize_any(UniqueKeys)
+    }
+}
+
+async fn rewrite_crash(
+    payload: Bytes,
+    content_type: &str,
+    handle: Uuid,
+    project: &str,
+) -> Result<DiagnosticEnvelope, BrokerError> {
+    let invalid = || BrokerError::Malformed("invalid crash multipart".into());
+    if content_type.len() > 1024 {
+        return Err(invalid());
+    }
+    let boundary = multer::parse_boundary(content_type).map_err(|_| invalid())?;
+    if !(1..=70).contains(&boundary.len())
+        || !boundary
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"()+_,-./:=?".contains(&b))
+    {
+        return Err(invalid());
+    }
+    // RFC 2046 permits MIME special characters in a quoted boundary.
+    let content_type = if boundary.bytes().any(|b| b"(),/:=?".contains(&b)) {
+        format!("multipart/form-data; boundary=\"{boundary}\"")
+    } else {
+        format!("multipart/form-data; boundary={boundary}")
+    };
+    let first = format!("--{boundary}\r\n");
+    let following = format!("\r\n--{boundary}");
+    // Detritus requires metadata first. Require a normal opening delimiter
+    // (no preamble) so we can splice just its body without re-encoding parts.
+    let headers = payload.strip_prefix(first.as_bytes()).ok_or_else(invalid)?;
+    let header_len = headers
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .ok_or_else(invalid)?;
+    let start = first.len() + header_len + 4;
+    let input =
+        futures_util::stream::once(std::future::ready(Ok::<_, std::io::Error>(payload.clone())));
+    let constraints = multer::Constraints::new()
+        .size_limit(multer::SizeLimit::new().for_field("metadata", 64 * 1024));
+    let mut parts = multer::Multipart::with_constraints(input, boundary, constraints);
+    let part = parts
+        .next_field()
+        .await
+        .map_err(|_| invalid())?
+        .ok_or_else(invalid)?;
+    if part.name() != Some("metadata") {
+        return Err(invalid());
+    }
+    let metadata = part.bytes().await.map_err(|_| invalid())?;
+    let tail = payload[start..]
+        .strip_prefix(metadata.as_ref())
+        .ok_or_else(invalid)?;
+    if !tail.starts_with(following.as_bytes()) {
+        return Err(invalid());
+    }
+    let CrashJson(mut metadata) = serde_json::from_slice(&metadata).map_err(|_| invalid())?;
+    let source = metadata
+        .get_mut("source")
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(invalid)?;
+    source.insert("project".into(), project.into());
+    source.insert("install_id".into(), handle.to_string().into());
+    let metadata = serde_json::to_vec(&metadata).map_err(|_| invalid())?;
+    if metadata.len() > 64 * 1024 {
+        return Err(invalid());
+    }
+    let mut has_dump = false;
+    while let Some(part) = parts.next_field().await.map_err(|_| invalid())? {
+        match part.name() {
+            Some("dump") if !has_dump => has_dump = true,
+            Some(name) if name.starts_with("attach:") => {}
+            _ => return Err(invalid()),
+        }
+    }
+    if !has_dump {
+        return Err(invalid());
+    }
+    Ok(DiagnosticEnvelope::Crash {
+        content_type,
+        body: [&payload[..start], &metadata, tail].concat(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROJECT: &str = "example-game";
+
+    #[tokio::test]
+    async fn malformed_crash_parts_and_metadata_are_rejected() {
+        let handle = Uuid::from_u128(1);
+        let multipart = |preamble: &str, boundary: &str, metadata: &str, parts: &[&str]| {
+            let mut body = format!(
+                "{preamble}--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{metadata}\r\n"
+            );
+            for name in parts {
+                body.push_str(&format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\nx\r\n"
+                ));
+            }
+            body.push_str(&format!("--{boundary}--\r\n"));
+            Bytes::from(body)
+        };
+        let valid = r#"{"source": {}}"#;
+        let ct = "multipart/form-data; boundary=test";
+        for (preamble, metadata, parts) in [
+            ("preamble\r\n", valid, &["dump"][..]),
+            ("", valid, &[]),
+            ("", valid, &["dump", "dump"]),
+            ("", valid, &["dump", "metadata"]),
+            ("", valid, &["dump", "unknown"]),
+            ("", r#"{"source":{},"source":{}}"#, &["dump"]),
+            ("", r#"{"source":{"x":1,"\u0078":2}}"#, &["dump"]),
+            ("", r#"{"source":{},"extra":[{"x":1,"x":2}]}"#, &["dump"]),
+        ] {
+            let body = multipart(preamble, "test", metadata, parts);
+            assert!(
+                matches!(
+                    rewrite_crash(body, ct, handle, PROJECT).await,
+                    Err(BrokerError::Malformed(_))
+                ),
+                "{preamble:?}, {metadata}, {parts:?}"
+            );
+        }
+        for boundary in ["", "test$", "test ", "test space", &"x".repeat(71)] {
+            let ct = format!("multipart/form-data; boundary=\"{boundary}\"");
+            let body = multipart("", boundary, valid, &["dump"]);
+            assert!(
+                matches!(
+                    rewrite_crash(body, &ct, handle, PROJECT).await,
+                    Err(BrokerError::Malformed(_))
+                ),
+                "{boundary:?}"
+            );
+        }
+        let boundary = "a()+_,-./:=?Z9";
+        let ct = format!("multipart/form-data; boundary=\"{boundary}\"; ignored=client");
+        let body = multipart("", boundary, valid, &["dump", "attach:test"]);
+        let DiagnosticEnvelope::Crash { content_type, .. } =
+            rewrite_crash(body, &ct, handle, PROJECT).await.unwrap()
+        else {
+            panic!("expected crash envelope");
+        };
+        assert_eq!(multer::parse_boundary(&content_type).unwrap(), boundary);
+        assert!(!content_type.contains("ignored"));
+    }
+
+    fn strings(resource: &Resource, key: &str) -> Vec<String> {
+        resource
+            .attributes
+            .iter()
+            .filter(|attr| attr.key == key)
+            .map(|attr| {
+                StringValue::decode(attr.value.as_deref().unwrap())
+                    .unwrap()
+                    .value
+            })
+            .collect()
+    }
+
+    #[test]
+    fn raw_otlp_overwrites_every_copy_of_each_source_attribute_and_preserves_scopes() {
+        let attributes = [
+            ("source.project", "bad"),
+            ("source.install_id", "fake"),
+            ("source.install_id", "also fake"),
+            ("source.version", "test-build"),
+        ]
+        .map(|(key, value)| KeyValue::string(key, value.into()));
+        let scope = ScopeLogs {
+            log_records: vec![LogRecord {
+                event_name: "start".into(),
+                body: Some(StringValue {
+                    value: "sample".into(),
+                }),
+            }],
+        }
+        .encode_to_vec();
+        let input = ExportLogsServiceRequest {
+            resource_logs: vec![
+                ResourceLogs {
+                    resource: Some(Resource {
+                        attributes: attributes.to_vec(),
+                        ..Resource::default()
+                    }),
+                    scope_logs: vec![scope.clone()],
+                    schema_url: "test".into(),
+                },
+                ResourceLogs::default(),
+            ],
+        };
+        let handle = Uuid::from_u128(42);
+        let wire = rewrite_logs(
+            DiagnosticKind::OtlpLogs,
+            &input.encode_to_vec(),
+            handle,
+            "play",
+            PROJECT,
+        )
+        .unwrap();
+        let output = ExportLogsServiceRequest::decode(wire.as_slice()).unwrap();
+        assert_eq!(output.resource_logs[0].scope_logs, [scope]);
+        assert_eq!(output.resource_logs[0].schema_url, "test");
+        for block in &output.resource_logs {
+            let resource = block.resource.as_ref().unwrap();
+            assert_eq!(strings(resource, "source.project"), [PROJECT]);
+            assert_eq!(strings(resource, "source.install_id"), [handle.to_string()]);
+            assert_eq!(strings(resource, "source.platform"), ["play"]);
+        }
+        assert_eq!(
+            strings(
+                output.resource_logs[0].resource.as_ref().unwrap(),
+                "source.version"
+            ),
+            ["test-build"]
+        );
+        assert!(rewrite_logs(DiagnosticKind::OtlpLogs, &[0xff], handle, "play", PROJECT).is_err());
+    }
+
+    #[test]
+    fn gameplay_events_become_otlp_log_records_under_the_install_handle() {
+        let handle = Uuid::from_u128(42);
+        let input = serde_json::json!({
+            "source": {"project":"untrusted", "install_id":"fake"},
+            "events":[{"event_type":"launch","sequence":1},{"event_type":"match","sequence":2}],
+        });
+        let bytes = rewrite_logs(
+            DiagnosticKind::Logs,
+            input.to_string().as_bytes(),
+            handle,
+            "play",
+            PROJECT,
+        )
+        .unwrap();
+        let output = ExportLogsServiceRequest::decode(bytes.as_slice()).unwrap();
+        let block = &output.resource_logs[0];
+        let resource = block.resource.as_ref().unwrap();
+        assert_eq!(strings(resource, "source.project"), [PROJECT]);
+        assert_eq!(strings(resource, "source.install_id"), [handle.to_string()]);
+        let scope = ScopeLogs::decode(block.scope_logs[0].as_slice()).unwrap();
+        assert_eq!(scope.log_records.len(), 2);
+        for (record, event) in scope
+            .log_records
+            .iter()
+            .zip(input["events"].as_array().unwrap())
+        {
+            assert_eq!(record.event_name, event["event_type"].as_str().unwrap());
+            let decoded: serde_json::Value =
+                serde_json::from_str(&record.body.as_ref().unwrap().value).unwrap();
+            assert_eq!(&decoded, event);
+        }
+    }
+}

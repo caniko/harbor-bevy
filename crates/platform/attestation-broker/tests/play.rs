@@ -38,7 +38,13 @@ fn secrets() -> InMemorySecrets {
 }
 
 fn config() -> BrokerConfig {
-    BrokerConfig::new(1001, "http://127.0.0.1:4317".to_string(), policy())
+    BrokerConfig::new(
+        1001,
+        "http://127.0.0.1:4317".to_string(),
+        policy(),
+        "example",
+        "example-game",
+    )
 }
 
 fn policy() -> AttestationPolicy {

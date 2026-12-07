@@ -52,6 +52,7 @@ pub fn poll_network_events(
             ActorEvent::ListenStarted { addr } => {
                 debug!("Listening on {addr}");
                 let addr_str = addr.to_string();
+                #[cfg(feature = "webrtc")]
                 if addr_str.contains("/webrtc-direct") {
                     info!("WEBRTC_JOIN_ADDR={addr}");
                 }

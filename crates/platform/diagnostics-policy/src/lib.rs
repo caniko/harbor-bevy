@@ -95,14 +95,25 @@ pub fn expired(
         .unwrap_or(false)
 }
 
+/// An installation's request to delete its diagnostics.
 #[derive(Clone, Copy, Debug)]
 pub struct DeleteRequest {
-    pub now: SystemTime,
+    pub install_pub: [u8; 32],
+    /// Unix seconds at which the installation signed the request.
+    pub requested_at: u64,
 }
 
 impl DeleteRequest {
-    pub fn server_deadline(self) -> SystemTime {
-        self.now + Duration::from_secs(u64::from(DELETION_SLA_DAYS) * 86_400)
+    /// Bytes signed and verified with Ed25519. Use the same namespace as the
+    /// broker and the original timestamp, before any server-side clamping.
+    pub fn canonical_bytes(&self, namespace: &str) -> Vec<u8> {
+        [
+            namespace.as_bytes(),
+            b"/diagnostics-delete/v1".as_slice(),
+            &self.install_pub,
+            &self.requested_at.to_le_bytes(),
+        ]
+        .concat()
     }
 }
 
@@ -128,18 +139,4 @@ pub fn apply_local_delete() -> LocalDelete {
 
 pub trait Signer {
     fn sign(&self, bytes: &[u8]) -> Vec<u8>;
-}
-
-pub fn deletion_canonical_bytes(request: &DeleteRequest) -> Vec<u8> {
-    request
-        .server_deadline()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-        .to_le_bytes()
-        .to_vec()
-}
-
-pub fn sign_deletion(request: &DeleteRequest, signer: &impl Signer) -> Vec<u8> {
-    signer.sign(&deletion_canonical_bytes(request))
 }

@@ -1,12 +1,26 @@
-use std::time::{Duration, UNIX_EPOCH};
+use std::sync::Mutex;
 
+use attestation_broker::install::{DELETION_RETENTION_SECS, DELETION_SLA_SECS, source_handle};
 use attestation_broker::{
-    Broker, BrokerConfig, BrokerError, DeletionQueue, FakeDetritus, FakeSteamApi,
-    FileDeletionQueue, FileReportSink, InMemorySecrets, MemoryDeletionQueue, MemoryReportSink,
-    ReportSink, Scope,
+    Broker, BrokerConfig, BrokerError, DELETION_QUEUE_FILENAME, DeletionQueue, DiagnosticKind,
+    FakeDetritus, FakeSteamApi, FileReportSink, InMemorySecrets, MemoryReportSink, Scope,
+    run_deletion_tick,
 };
-use diagnostics_policy::{Consent, Purpose};
+use diagnostics_policy::{Consent, DeleteRequest};
 use platform_attestation::{AttestationPolicy, InstantSource, SteamTicket, VerifiedAgeSignal};
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+
+const NAMESPACE: &str = "example";
+
+fn config() -> BrokerConfig {
+    BrokerConfig::new(
+        1001,
+        "http://127.0.0.1:4317".into(),
+        AttestationPolicy::new("com.example.game", "example:play-age:v1"),
+        NAMESPACE,
+        "example-game",
+    )
+}
 
 const NOW: u64 = 1_700_000_000;
 const BEARER: &str = "detritus-bearer-secret";
@@ -42,14 +56,6 @@ fn ticket() -> SteamTicket {
     }
 }
 
-fn config() -> BrokerConfig {
-    BrokerConfig::new(
-        1001,
-        "http://127.0.0.1:4317".into(),
-        AttestationPolicy::new("com.example.game", "example:play-age:v1"),
-    )
-}
-
 fn broker() -> Broker<FakeSteamApi, FakeDetritus> {
     Broker::new(
         config(),
@@ -58,6 +64,20 @@ fn broker() -> Broker<FakeSteamApi, FakeDetritus> {
         FakeDetritus::default(),
     )
     .expect("test secrets complete")
+}
+
+fn deletion(seed: u8, requested_at: u64) -> (DeleteRequest, [u8; 64]) {
+    let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
+    let request = DeleteRequest {
+        install_pub: key.public_key().as_ref().try_into().unwrap(),
+        requested_at,
+    };
+    let signature = key
+        .sign(&request.canonical_bytes(NAMESPACE))
+        .as_ref()
+        .try_into()
+        .unwrap();
+    (request, signature)
 }
 
 fn signed_report(seed_byte: u8) -> trust_safety::SignedReport {
@@ -141,29 +161,51 @@ fn client_report_json_survives_broker_parse_with_signature_intact() {
 
 #[test]
 fn file_queues_survive_reopen() {
-    let dir = std::env::temp_dir().join(format!("cb_broker_reopen_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    {
-        let mut sink = FileReportSink::open(dir.join("reports.json")).expect("opens empty");
-        let mut queue = FileDeletionQueue::open(dir.join("deletions.json")).expect("opens empty");
-        assert!(sink.store("sub-1", &signed_report(1)).expect("stores"));
-        queue.enqueue("sub-1", NOW + 1).expect("enqueues");
-        // Idempotent retries: same signature stores once, same subject upserts.
-        assert!(!sink.store("sub-1", &signed_report(1)).expect("dedupes"));
-        queue.enqueue("sub-1", NOW + 2).expect("upserts");
-        assert_eq!(sink.reports().len(), 1);
-        assert_eq!(queue.jobs().len(), 1);
-        assert_eq!(queue.jobs()[0].deadline_unix_secs, NOW + 2);
-    }
-    let sink = FileReportSink::open(dir.join("reports.json")).expect("reopens");
-    let queue = FileDeletionQueue::open(dir.join("deletions.json")).expect("reopens");
+    let dir = tempfile::tempdir().unwrap();
+    let reports = dir.path().join("reports.json");
+    let deletions = dir.path().join(DELETION_QUEUE_FILENAME);
+    let mut sink = FileReportSink::open(reports.clone()).unwrap();
+    let queue = Mutex::new(DeletionQueue::open(deletions.clone()).unwrap());
+    let mut broker = broker();
+    let token = broker
+        .attest_steam(&ticket(), None, &ClockAt(NOW))
+        .unwrap()
+        .token;
+    broker
+        .submit_report(&token, &signed_report(1), &mut sink, &ClockAt(NOW))
+        .unwrap();
+    let report_bytes = std::fs::read(&reports).unwrap();
+    let (request, sig) = deletion(1, NOW);
+    let handle = source_handle(NAMESPACE, &request.install_pub);
+    broker
+        .submit_deletion(&token, &request, &sig, &queue, &ClockAt(NOW))
+        .unwrap();
+    let detritus = broker.detritus_client();
+    run_deletion_tick(&queue, &*detritus, NOW).unwrap();
+    assert_eq!(*detritus.purge_calls.lock().unwrap(), [handle]);
+    assert_eq!(std::fs::read(&reports).unwrap(), report_bytes);
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&deletions).unwrap()).unwrap();
+    assert_eq!(
+        stored,
+        serde_json::json!({
+            handle.to_string(): {
+                "handle": handle.to_string(), "requested_at": NOW, "received_at": NOW,
+                "deadline": NOW + DELETION_SLA_SECS, "attempts": 0, "next_attempt": NOW,
+                "done_at": NOW
+            }
+        })
+    );
+    let sink = FileReportSink::open(reports).expect("reopens");
+    let mut queue = DeletionQueue::open(deletions.clone()).expect("reopens");
     assert_eq!(sink.reports().len(), 1);
-    assert_eq!(sink.reports()[0].subject, "sub-1");
+    assert_eq!(sink.reports()[0].subject, "76561198000000001");
     trust_safety::verify_report(&sink.reports()[0].report).expect("verifies");
-    assert_eq!(queue.jobs().len(), 1);
-    assert_eq!(queue.jobs()[0].deadline_unix_secs, NOW + 2);
-    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(queue.records()[&handle].done_at, Some(NOW));
+    queue.repurge(NOW + 1).unwrap();
+    let queue = DeletionQueue::open(deletions).unwrap();
+    assert_eq!(queue.records()[&handle].done_at, None);
+    assert_eq!(queue.records()[&handle].next_attempt, NOW + 1);
 }
 
 #[test]
@@ -172,9 +214,9 @@ fn corrupt_stores_refuse_to_load() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("reports.json"), "[[[not valid").unwrap();
-    std::fs::write(dir.join("deletions.json"), r#"[{"subject": 42}]"#).unwrap();
+    std::fs::write(dir.join(DELETION_QUEUE_FILENAME), r#"[{"subject": 42}]"#).unwrap();
     assert!(FileReportSink::open(dir.join("reports.json")).is_err());
-    assert!(FileDeletionQueue::open(dir.join("deletions.json")).is_err());
+    assert!(DeletionQueue::open(dir.join(DELETION_QUEUE_FILENAME)).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -332,27 +374,75 @@ fn bad_report_signature_rejected() {
 }
 
 #[test]
-fn deletion_accepted_with_30_day_deadline() {
+fn only_the_named_install_can_delete_and_replay_never_extends_its_deadline() {
     let mut broker = broker();
     let token = broker
         .attest_steam(&ticket(), None, &ClockAt(NOW))
         .expect("ok fixture attests")
         .token;
-    let request = diagnostics_policy::DeleteRequest {
-        now: UNIX_EPOCH + Duration::from_secs(NOW),
-    };
-    let mut queue = MemoryDeletionQueue::default();
+    let (request, signature) = deletion(1, NOW - 1);
+    let other_key = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+    let wrong_signature = other_key.sign(&request.canonical_bytes(NAMESPACE));
+    let queue = Mutex::new(DeletionQueue::default());
+    let mut corrupt = signature;
+    corrupt[0] ^= 1;
+    for bad_signature in [corrupt, wrong_signature.as_ref().try_into().unwrap()] {
+        let err = broker
+            .submit_deletion(&token, &request, &bad_signature, &queue, &ClockAt(NOW))
+            .unwrap_err();
+        assert_eq!(err, BrokerError::InvalidSignature);
+        assert_eq!(err.http_status(), 403);
+    }
+    assert!(queue.lock().unwrap().records().is_empty());
+
     let deadline = broker
-        .submit_deletion(&token, &request, &mut queue, &ClockAt(NOW))
+        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
         .expect("deletion accepted");
-    assert_eq!(deadline, NOW + 30 * 86_400);
+    let handle = source_handle(NAMESPACE, &request.install_pub);
+    assert_eq!(deadline, NOW - 1 + DELETION_SLA_SECS);
+    let detritus = broker.detritus_client();
+    run_deletion_tick(&queue, &*detritus, NOW).unwrap();
+    assert_eq!(queue.lock().unwrap().records()[&handle].done_at, Some(NOW));
+
+    let (newer, signature) = deletion(1, NOW + 10);
+    let replay = broker
+        .submit_deletion(&token, &newer, &signature, &queue, &ClockAt(NOW + 2))
+        .unwrap();
+    assert_eq!(replay, deadline);
+    let record = queue.lock().unwrap().records()[&handle];
+    assert_eq!(record.requested_at, NOW - 1);
+    assert_eq!(record.received_at, NOW);
+    assert_eq!(record.next_attempt, NOW);
+    assert_eq!(record.done_at, Some(NOW));
+    assert_eq!(record.attempts, 0);
+}
+
+#[test]
+fn signed_zero_timestamp_is_clamped_and_tombstone_lives_until_receipt_plus_retention() {
+    let mut broker = broker();
+    let token = broker
+        .attest_steam(&ticket(), None, &ClockAt(NOW))
+        .unwrap()
+        .token;
+    let (request, signature) = deletion(1, 0);
+    let handle = source_handle(NAMESPACE, &request.install_pub);
+    let queue = Mutex::new(DeletionQueue::default());
+    let record = || queue.lock().unwrap().records().get(&handle).copied();
+    let deadline = broker
+        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
+        .unwrap();
     assert_eq!(
-        queue.jobs,
-        vec![attestation_broker::DeletionJob {
-            subject: "76561198000000001".to_string(),
-            deadline_unix_secs: deadline,
-        }]
+        record().unwrap().requested_at,
+        NOW - DELETION_RETENTION_SECS
     );
+    assert_eq!(deadline, NOW - DELETION_RETENTION_SECS + DELETION_SLA_SECS);
+    let detritus = broker.detritus_client();
+    run_deletion_tick(&queue, &*detritus, NOW).unwrap();
+    assert_eq!(record().unwrap().done_at, Some(NOW));
+    run_deletion_tick(&queue, &*detritus, NOW + DELETION_RETENTION_SECS - 1).unwrap();
+    assert!(record().is_some());
+    run_deletion_tick(&queue, &*detritus, NOW + DELETION_RETENTION_SECS).unwrap();
+    assert!(record().is_none());
 }
 
 #[test]
@@ -364,20 +454,22 @@ fn child_diagnostics_forward_denied_without_touching_detritus() {
         .attest_steam(&ticket(), None, &ClockAt(NOW))
         .expect("unknown-protection token mints")
         .token;
-    let err = broker
-        .forward_diagnostic(
-            &token,
-            b"diagnostic bytes",
-            Consent::Granted,
-            Purpose::GameplayLogs,
-            &ClockAt(NOW),
-        )
-        .expect_err("child/unknown diagnostics refused");
-    assert_eq!(err, BrokerError::MissingScope(Scope::Diagnostics));
+    let result = broker.begin_diagnostic(
+        &token,
+        &[0; 32],
+        Consent::Granted,
+        DiagnosticKind::Logs,
+        &ClockAt(NOW),
+    );
+    assert_eq!(
+        result.err(),
+        Some(BrokerError::MissingScope(Scope::Diagnostics))
+    );
+    assert!(broker.detritus_client().calls.lock().unwrap().is_empty());
 }
 
-#[test]
-fn adult_diagnostics_forward_allowed_then_withdrawn_refused() {
+#[tokio::test]
+async fn adult_diagnostics_forward_allowed_then_withdrawn_and_tombstoned_refused() {
     let mut broker = broker();
     let token = broker
         .attest_steam(&ticket(), Some(VerifiedAgeSignal::Adult), &ClockAt(NOW))
@@ -387,25 +479,146 @@ fn adult_diagnostics_forward_allowed_then_withdrawn_refused() {
         .verify_token(&token, &ClockAt(NOW))
         .expect("token verifies");
     assert!(scoped.scopes.contains(&Scope::Diagnostics));
-    broker
-        .forward_diagnostic(
+    let queue = Mutex::new(DeletionQueue::default());
+    let (request, signature) = deletion(1, NOW);
+    let pending = broker
+        .begin_diagnostic(
             &token,
-            b"diagnostic bytes",
+            &request.install_pub,
             Consent::Granted,
-            Purpose::GameplayLogs,
+            DiagnosticKind::Logs,
             &ClockAt(NOW),
         )
-        .expect("adult granted consent forwards");
-    let err = broker
+        .unwrap();
+    pending
         .forward_diagnostic(
-            &token,
-            b"diagnostic bytes",
-            Consent::Withdrawn,
-            Purpose::GameplayLogs,
+            &queue,
+            br#"{"events":[{"event_type":"launch"}]}"#.to_vec(),
             &ClockAt(NOW),
         )
-        .expect_err("withdrawn consent refused");
-    assert_eq!(err, BrokerError::MissingScope(Scope::Diagnostics));
+        .await
+        .expect("adult granted consent forwards");
+    let result = broker.begin_diagnostic(
+        &token,
+        &request.install_pub,
+        Consent::Withdrawn,
+        DiagnosticKind::Logs,
+        &ClockAt(NOW),
+    );
+    assert_eq!(
+        result.err(),
+        Some(BrokerError::MissingScope(Scope::Diagnostics))
+    );
+
+    broker
+        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
+        .unwrap();
+    let result = broker
+        .begin_diagnostic(
+            &token,
+            &request.install_pub,
+            Consent::Granted,
+            DiagnosticKind::Logs,
+            &ClockAt(NOW),
+        )
+        .unwrap()
+        .forward_diagnostic(&queue, br#"{"events":[]}"#.to_vec(), &ClockAt(NOW))
+        .await;
+    assert_eq!(result, Err(BrokerError::Gone));
+    assert_eq!(broker.detritus_client().calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_forward_that_finishes_after_the_purge_rearms_the_persisted_tombstone() {
+    use attestation_broker::{DetritusClient, DiagnosticEnvelope};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct StalledForward {
+        started: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl DetritusClient for StalledForward {
+        fn forward(&self, _: DiagnosticEnvelope) -> Result<(), BrokerError> {
+            self.started.send(()).unwrap();
+            self.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok(())
+        }
+        fn purge(&self, _: uuid::Uuid) -> Result<(), BrokerError> {
+            Ok(())
+        }
+    }
+    let (started, arrived) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let mut broker = Broker::new(
+        config(),
+        &secrets(),
+        steam_api(steam_ok()),
+        StalledForward {
+            started,
+            release: Mutex::new(gate),
+        },
+    )
+    .unwrap();
+    let token = broker
+        .attest_steam(&ticket(), Some(VerifiedAgeSignal::Adult), &ClockAt(NOW))
+        .unwrap()
+        .token;
+    let (request, signature) = deletion(1, NOW);
+    let handle = source_handle(NAMESPACE, &request.install_pub);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(DELETION_QUEUE_FILENAME);
+    let queue = Mutex::new(DeletionQueue::open(path.clone()).unwrap());
+    let pending = broker
+        .begin_diagnostic(
+            &token,
+            &request.install_pub,
+            Consent::Granted,
+            DiagnosticKind::Logs,
+            &ClockAt(NOW),
+        )
+        .unwrap();
+    std::thread::scope(|s| {
+        let queue = &queue;
+        let upload = s.spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(pending.forward_diagnostic(
+                    queue,
+                    br#"{"events":[]}"#.to_vec(),
+                    &ClockAt(NOW + 2),
+                ))
+        });
+        arrived.recv_timeout(Duration::from_secs(5)).unwrap();
+        broker
+            .submit_deletion(&token, &request, &signature, queue, &ClockAt(NOW))
+            .unwrap();
+        let detritus = broker.detritus_client();
+        run_deletion_tick(queue, &*detritus, NOW + 1).unwrap();
+        assert_eq!(
+            queue.lock().unwrap().records()[&handle].done_at,
+            Some(NOW + 1)
+        );
+        // A process crash before the reply must not leave a completed record
+        // on disk: the upstream upload might already have written new data.
+        let on_disk = DeletionQueue::open(path.clone()).unwrap();
+        assert_eq!(on_disk.records()[&handle].done_at, None);
+        release.send(()).unwrap();
+        assert_eq!(upload.join().unwrap(), Err(BrokerError::Gone));
+    });
+    let stored = DeletionQueue::open(path).unwrap();
+    assert_eq!(stored.records()[&handle].done_at, None);
+    assert_eq!(stored.records()[&handle].next_attempt, NOW + 2);
+    run_deletion_tick(&queue, &*broker.detritus_client(), NOW + 2).unwrap();
+    assert_eq!(
+        queue.lock().unwrap().records()[&handle].done_at,
+        Some(NOW + 2)
+    );
 }
 
 #[test]

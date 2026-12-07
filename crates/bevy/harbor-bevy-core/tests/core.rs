@@ -44,9 +44,10 @@ fn store_roundtrips_replaces_and_removes_typed_data() {
 }
 
 #[test]
-fn store_rejects_invalid_keys_and_corrupt_archives_and_cleans_failed_writes() {
+fn invalid_keys_are_rejected_without_io() {
     let scratch = Scratch::new();
-    let store = FileStore::from_dir(&scratch.0);
+    let root = scratch.0.join("store");
+    let store = FileStore::from_dir(&root);
     for key in [
         "",
         ".",
@@ -57,31 +58,190 @@ fn store_rejects_invalid_keys_and_corrupt_archives_and_cleans_failed_writes() {
         "/absolute",
         "C:drive",
         "key\0",
+        "a\nb",
+        "a\u{7f}b",
+        "bad?key",
+        "bad*key",
+        "a<b",
+        "a>b",
+        "a\"b",
+        "a|b",
+        "NUL",
+        "con",
+        "com1.txt",
+        "COM².log",
+        "CON .log",
+        "LPT9",
+        "CONIN$",
+        "trailing.",
+        "trailing ",
     ] {
-        assert!(matches!(
-            store.set(key, &42_u32),
-            Err(FileStoreError::InvalidKey(_))
-        ));
-        assert!(matches!(
-            store.get::<u32>(key),
-            Err(FileStoreError::InvalidKey(_))
-        ));
-        assert!(matches!(
-            store.remove(key),
-            Err(FileStoreError::InvalidKey(_))
-        ));
+        for error in [
+            store.set(key, &42_u32).unwrap_err(),
+            store.set_durable(key, &42_u32).unwrap_err(),
+            store.get::<u32>(key).unwrap_err(),
+            store.get_bounded::<u32>(key, 4).unwrap_err(),
+            store.remove(key).unwrap_err(),
+        ] {
+            assert!(matches!(error, FileStoreError::InvalidKey(value) if value == key));
+        }
     }
+    assert!(!root.exists());
+
+    fs::create_dir(&root).unwrap();
+    let outside = scratch.0.join("outside.bin");
+    fs::write(&outside, b"keep").unwrap();
+    assert!(matches!(
+        store.remove("../outside"),
+        Err(FileStoreError::InvalidKey(_))
+    ));
+    assert_eq!(fs::read(outside).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 0);
+}
+
+#[test]
+fn store_rejects_corrupt_archives() {
+    let scratch = Scratch::new();
+    let store = FileStore::from_dir(&scratch.0);
     fs::write(scratch.0.join("broken.bin"), []).unwrap();
     assert!(matches!(
         store.get::<Record>("broken"),
         Err(FileStoreError::Deserialize(_))
     ));
-    fs::create_dir(scratch.0.join("blocked.bin")).unwrap();
+}
+
+#[test]
+fn failed_rename_cleans_staging_file() {
+    let scratch = Scratch::new();
+    let store = FileStore::from_dir(&scratch.0);
+    let destination = scratch.0.join("blocked.bin");
+    fs::create_dir(&destination).unwrap();
+    let sentinel = destination.join("sentinel");
+    fs::write(&sentinel, b"keep").unwrap();
     assert!(matches!(
         store.set("blocked", &42_u32),
         Err(FileStoreError::Io(_))
     ));
-    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 2);
+    assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+}
+
+#[test]
+fn bounded_read_enforces_exact_limit_before_decoding() {
+    use std::io::ErrorKind;
+
+    let scratch = Scratch::new();
+    let store = FileStore::from_dir(&scratch.0);
+    let data = Record("test".into(), 42);
+    store.set("key", &data).unwrap();
+    let path = scratch.0.join("key.bin");
+    let mut bytes = fs::read(&path).unwrap();
+    let limit = bytes.len();
+    assert_eq!(store.get_bounded::<Record>("key", limit).unwrap(), data);
+    bytes.push(0);
+    fs::write(&path, bytes).unwrap();
+    assert!(matches!(
+        store.get_bounded::<Record>("key", limit),
+        Err(FileStoreError::Io(error)) if error.kind() == ErrorKind::InvalidData
+    ));
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(64 * 1024 * 1024 + 1)
+        .unwrap();
+    assert!(matches!(
+        store.get::<Record>("key"),
+        Err(FileStoreError::Io(error)) if error.kind() == ErrorKind::InvalidData
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn writes_and_overwrites_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    let store = FileStore::from_dir(&scratch.0);
+    let path = scratch.0.join("key.bin");
+    for value in [42_u32, 7] {
+        store.set("key", &value).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn writes_to_existing_store_below_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    let parent = scratch.0.join("search-only");
+    let dir = parent.join("store");
+    fs::create_dir_all(&dir).unwrap();
+    let original = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let store = FileStore::from_dir(&dir);
+    let result = store.set_durable("key", &42_u32);
+    fs::set_permissions(&parent, original).unwrap();
+    result.unwrap();
+    assert_eq!(store.get::<u32>("key").unwrap(), 42);
+}
+
+#[cfg(unix)]
+#[test]
+fn creates_store_below_writable_directory_with_search_only_parent() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new();
+    let ancestor = scratch.0.join("search-only");
+    let parent = ancestor.join("writable");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let original = fs::metadata(&ancestor).unwrap().permissions();
+    fs::set_permissions(&ancestor, fs::Permissions::from_mode(0o111)).unwrap();
+
+    let store = FileStore::from_dir(parent.join("store"));
+    let result = store.set_durable("key", &42_u32);
+    fs::set_permissions(&ancestor, original).unwrap();
+    result.unwrap();
+    assert_eq!(store.get::<u32>("key").unwrap(), 42);
+}
+
+#[cfg(unix)]
+#[test]
+fn creating_store_below_unreadable_writable_parent_fails_across_retries() {
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt};
+
+    let scratch = Scratch::new();
+    let parent = scratch.0.join("write-search-only");
+    let dir = parent.join("store");
+    fs::create_dir(&parent).unwrap();
+    let original = fs::metadata(&parent).unwrap().permissions();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o333)).unwrap();
+    if fs::File::open(&parent).is_ok() {
+        // A privileged test process may bypass mode bits.
+        fs::set_permissions(&parent, original).unwrap();
+        return;
+    }
+
+    let store = FileStore::from_dir(&dir);
+    let first = store.set_durable("key", &42_u32);
+    let second = store.set_durable("key", &42_u32);
+    fs::set_permissions(&parent, original).unwrap();
+    for result in [first, second] {
+        assert!(matches!(
+            result, Err(FileStoreError::Io(error)) if error.kind() == ErrorKind::PermissionDenied
+        ));
+    }
+    assert!(!dir.exists());
+    store.set_durable("key", &42_u32).unwrap();
+    assert_eq!(store.get::<u32>("key").unwrap(), 42);
 }
 
 #[test]
@@ -92,6 +252,9 @@ fn store_is_disabled_when_initialized_as_a_default_resource() {
     assert!(store.is_disabled());
     assert_eq!(store.root_dir(), None);
     store.set("key", &42_u32).unwrap();
+    assert!(
+        matches!(store.set_durable("key", &42_u32), Err(FileStoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)
+    );
     store.remove("key").unwrap();
     assert!(
         matches!(store.get::<u32>("key"), Err(FileStoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound)

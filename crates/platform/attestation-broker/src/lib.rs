@@ -17,7 +17,7 @@
 use std::error::Error;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -29,8 +29,16 @@ use platform_attestation::{
 };
 use sha2::Sha256;
 
+mod deletion;
+mod diagnostic;
+pub mod install;
 pub mod play;
 
+pub use deletion::{
+    DELETION_QUEUE_FILENAME, DELETION_TICK_SECS, DeletionQueue, DeletionRecord,
+    MAX_DELETION_RECORDS, run_deletion_tick,
+};
+pub use diagnostic::{DiagnosticEnvelope, DiagnosticKind, PendingDiagnostic};
 pub use play::{GooglePlayIntegrity, HttpPost, HttpReply, PlayIntegrityApi, ServiceAccount};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,6 +50,8 @@ pub const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
 pub struct BrokerConfig {
     pub steam_app_id: u32,
     pub play_policy: AttestationPolicy,
+    pub diagnostics_namespace: String,
+    pub detritus_project: Arc<str>,
     pub token_ttl_secs: u64,
     pub public_bind: String,
     pub detritus_url: String,
@@ -51,10 +61,18 @@ pub struct BrokerConfig {
 }
 
 impl BrokerConfig {
-    pub fn new(steam_app_id: u32, detritus_url: String, play_policy: AttestationPolicy) -> Self {
+    pub fn new(
+        steam_app_id: u32,
+        detritus_url: String,
+        play_policy: AttestationPolicy,
+        diagnostics_namespace: impl Into<String>,
+        detritus_project: impl Into<Arc<str>>,
+    ) -> Self {
         Self {
             steam_app_id,
             play_policy,
+            diagnostics_namespace: diagnostics_namespace.into(),
+            detritus_project: detritus_project.into(),
             token_ttl_secs: DEFAULT_TOKEN_TTL_SECS,
             public_bind: "127.0.0.1:8080".to_string(),
             detritus_url,
@@ -115,23 +133,42 @@ impl SteamWebApi for FakeSteamApi {
     }
 }
 
-/// Forwards authorized diagnostics to Detritus with the server-held bearer.
+/// Forwards and purges diagnostics in Detritus with the server-held bearer.
 pub trait DetritusClient {
-    fn forward(&self, payload: &[u8]) -> Result<(), BrokerError>;
+    fn forward(&self, envelope: DiagnosticEnvelope) -> Result<(), BrokerError>;
+    fn purge(&self, handle: uuid::Uuid) -> Result<(), BrokerError>;
 }
 
 #[derive(Default)]
 pub struct FakeDetritus {
-    pub calls: std::cell::RefCell<Vec<Vec<u8>>>,
-    pub fail: bool,
+    pub calls: Mutex<Vec<DiagnosticEnvelope>>,
+    pub purge_calls: Mutex<Vec<uuid::Uuid>>,
+    pub fail: std::sync::atomic::AtomicBool,
 }
 
 impl DetritusClient for FakeDetritus {
-    fn forward(&self, payload: &[u8]) -> Result<(), BrokerError> {
-        if self.fail {
+    fn forward(&self, envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
+        self.calls
+            .lock()
+            .map_err(|_| BrokerError::Storage)?
+            .push(envelope);
+        self.result()
+    }
+
+    fn purge(&self, handle: uuid::Uuid) -> Result<(), BrokerError> {
+        self.purge_calls
+            .lock()
+            .map_err(|_| BrokerError::Storage)?
+            .push(handle);
+        self.result()
+    }
+}
+
+impl FakeDetritus {
+    fn result(&self) -> Result<(), BrokerError> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(BrokerError::Upstream("detritus unreachable".into()));
         }
-        self.calls.borrow_mut().push(payload.to_vec());
         Ok(())
     }
 }
@@ -338,131 +375,6 @@ impl ReportSink for FileReportSink {
     }
 }
 
-/// Accepted deletion job bound to the authenticated subject.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DeletionJob {
-    pub subject: String,
-    pub deadline_unix_secs: u64,
-}
-
-/// Records accepted deletion jobs with their server-side deadline.
-/// Re-submission for the same subject is an idempotent upsert.
-pub trait DeletionQueue {
-    fn enqueue(&mut self, subject: &str, deadline_unix_secs: u64) -> Result<(), StoreError>;
-}
-
-#[derive(Default)]
-pub struct MemoryDeletionQueue {
-    pub jobs: Vec<DeletionJob>,
-}
-
-impl DeletionQueue for MemoryDeletionQueue {
-    fn enqueue(&mut self, subject: &str, deadline_unix_secs: u64) -> Result<(), StoreError> {
-        if let Some(job) = self.jobs.iter_mut().find(|job| job.subject == subject) {
-            job.deadline_unix_secs = deadline_unix_secs;
-        } else {
-            self.jobs.push(DeletionJob {
-                subject: subject.to_string(),
-                deadline_unix_secs,
-            });
-        }
-        Ok(())
-    }
-}
-
-/// File-backed deletion queue with the same durability contract as
-/// [`FileReportSink`].
-pub struct FileDeletionQueue {
-    path: std::path::PathBuf,
-    jobs: Vec<DeletionJob>,
-}
-
-impl FileDeletionQueue {
-    /// Same strictness contract as [`FileReportSink::open`].
-    pub fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
-        let jobs = match std::fs::read_to_string(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e),
-            Ok(text) => {
-                let array = serde_json::from_str::<serde_json::Value>(&text)
-                    .ok()
-                    .and_then(|v| v.as_array().cloned())
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "deletion queue corrupt",
-                        )
-                    })?;
-                let parsed: Vec<DeletionJob> = array
-                    .iter()
-                    .filter_map(|v| {
-                        Some(DeletionJob {
-                            subject: v.get("subject")?.as_str()?.to_string(),
-                            deadline_unix_secs: v.get("deadline")?.as_u64()?,
-                        })
-                    })
-                    .collect();
-                if parsed.is_empty() && !array.is_empty() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "deletion queue unreadable",
-                    ));
-                }
-                // Collapse duplicate subjects left by older versions.
-                let mut deduped: Vec<DeletionJob> = Vec::with_capacity(parsed.len());
-                for job in parsed {
-                    if let Some(slot) = deduped.iter_mut().find(|j| j.subject == job.subject) {
-                        slot.deadline_unix_secs = job.deadline_unix_secs;
-                    } else {
-                        deduped.push(job);
-                    }
-                }
-                deduped
-            }
-        };
-        Ok(Self { path, jobs })
-    }
-
-    pub fn jobs(&self) -> &[DeletionJob] {
-        &self.jobs
-    }
-
-    fn save(&self) -> Result<(), StoreError> {
-        let array: Vec<serde_json::Value> = self
-            .jobs
-            .iter()
-            .map(|job| {
-                serde_json::json!({"subject": job.subject, "deadline": job.deadline_unix_secs})
-            })
-            .collect();
-        if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let text = serde_json::to_string(&array).map_err(|_| StoreError)?;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(|_| StoreError)?;
-        }
-        let tmp = self.path.with_extension("tmp");
-        std::fs::write(&tmp, text).map_err(|_| StoreError)?;
-        std::fs::rename(&tmp, &self.path).map_err(|_| StoreError)?;
-        Ok(())
-    }
-}
-
-impl DeletionQueue for FileDeletionQueue {
-    fn enqueue(&mut self, subject: &str, deadline_unix_secs: u64) -> Result<(), StoreError> {
-        if let Some(job) = self.jobs.iter_mut().find(|job| job.subject == subject) {
-            job.deadline_unix_secs = deadline_unix_secs;
-        } else {
-            self.jobs.push(DeletionJob {
-                subject: subject.to_string(),
-                deadline_unix_secs,
-            });
-        }
-        self.save()
-    }
-}
-
 fn bytes_field(value: &serde_json::Value) -> Option<Vec<u8>> {
     value
         .as_array()?
@@ -606,6 +518,10 @@ pub enum BrokerError {
     InvalidToken,
     MissingScope(Scope),
     BadReport,
+    /// The request was not signed by the named install key (HTTP 403).
+    InvalidSignature,
+    Gone,
+    ServiceUnavailable,
     Upstream(String),
     Misconfigured(&'static str),
     /// Route disabled (platform credentials absent) or at capacity.
@@ -632,6 +548,9 @@ impl fmt::Display for BrokerError {
             Self::InvalidToken => f.write_str("token is invalid or expired"),
             Self::MissingScope(scope) => write!(f, "token lacks {} scope", scope.name()),
             Self::BadReport => f.write_str("report signature is invalid"),
+            Self::InvalidSignature => f.write_str("deletion signature is invalid"),
+            Self::Gone => f.write_str("diagnostics for this install have been deleted"),
+            Self::ServiceUnavailable => f.write_str("deletion queue at capacity, retry later"),
             Self::Upstream(detail) => write!(f, "upstream unavailable: {detail}"),
             Self::Misconfigured(what) => write!(f, "broker misconfigured: {what}"),
         }
@@ -646,12 +565,17 @@ impl BrokerError {
         match self {
             Self::Malformed(_) | Self::BadReport => 400,
             Self::Expired | Self::InvalidToken => 401,
-            Self::WrongApp | Self::WrongPlatform | Self::Untrusted | Self::MissingScope(_) => 403,
+            Self::WrongApp
+            | Self::WrongPlatform
+            | Self::Untrusted
+            | Self::MissingScope(_)
+            | Self::InvalidSignature => 403,
             Self::Replayed => 409,
+            Self::Gone => 410,
             Self::RateLimited => 429,
             Self::Upstream(_) => 502,
             Self::Misconfigured(_) | Self::Storage => 500,
-            Self::Unavailable(_) => 503,
+            Self::Unavailable(_) | Self::ServiceUnavailable => 503,
         }
     }
 }
@@ -725,9 +649,10 @@ pub struct Broker<W, D> {
     /// Shared so the Google round trip can run without the broker lock.
     play: Option<Arc<dyn PlayIntegrityApi + Send + Sync>>,
     play_nonces: IssuedNonces,
+    deletion_rate_limit: deletion::DeletionRateLimit,
     rng: ring::rand::SystemRandom,
     steam: W,
-    detritus: D,
+    detritus: Arc<D>,
     cache: MemoryNonceCache,
 }
 
@@ -766,15 +691,27 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
                 "play package and age hash domain",
             ));
         }
+        if config.diagnostics_namespace.is_empty()
+            || !config
+                .diagnostics_namespace
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(BrokerError::Misconfigured("diagnostics namespace"));
+        }
+        if config.detritus_project.trim().is_empty() {
+            return Err(BrokerError::Misconfigured("Detritus project"));
+        }
         Ok(Self {
             config,
             hmac_key,
             detritus_bearer,
             play: None,
             play_nonces: IssuedNonces::default(),
+            deletion_rate_limit: deletion::DeletionRateLimit::default(),
             rng: ring::rand::SystemRandom::new(),
             steam,
-            detritus,
+            detritus: Arc::new(detritus),
             cache: MemoryNonceCache::default(),
         })
     }
@@ -787,6 +724,10 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
 
     pub fn detritus_bearer(&self) -> &str {
         &self.detritus_bearer
+    }
+
+    pub fn detritus_client(&self) -> Arc<D> {
+        self.detritus.clone()
     }
 
     fn mint(
@@ -1044,46 +985,71 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         Ok(())
     }
 
-    /// Accept a deletion request; returns the server-side deadline (unix secs,
-    /// 30-day SLA from [`diagnostics_policy`]).
+    /// Rate-limit the deletion HTTP ingress before parsing or verifying the request.
+    pub fn admit_deletion(
+        &mut self,
+        caller: IpAddr,
+        clock: &impl InstantSource,
+    ) -> Result<(), BrokerError> {
+        self.deletion_rate_limit.admit(caller, clock.now_secs())
+    }
+
+    /// Accept a signed deletion request under any live delete grant. The
+    /// authenticated subject is not needed to identify the install.
     pub fn submit_deletion(
         &self,
         token: &str,
         request: &diagnostics_policy::DeleteRequest,
-        queue: &mut impl DeletionQueue,
+        signature: &[u8; 64],
+        queue: &Mutex<DeletionQueue>,
         clock: &impl InstantSource,
     ) -> Result<u64, BrokerError> {
-        let scoped = self.require_scope(token, Scope::Delete, clock)?;
-        let deadline = request
-            .server_deadline()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        queue
-            .enqueue(&scoped.sub, deadline)
-            .map_err(|_| BrokerError::Storage)?;
-        Ok(deadline)
+        self.require_scope(token, Scope::Delete, clock)?;
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, request.install_pub)
+            .verify(
+                &request.canonical_bytes(&self.config.diagnostics_namespace),
+                signature,
+            )
+            .map_err(|_| BrokerError::InvalidSignature)?;
+        queue.lock().map_err(|_| BrokerError::Storage)?.enqueue(
+            install::source_handle(&self.config.diagnostics_namespace, &request.install_pub),
+            request.requested_at,
+            clock.now_secs(),
+        )
     }
 
-    /// Forward diagnostics to Detritus. Child or scope-less tokens are refused
-    /// and Detritus is never contacted.
-    pub fn forward_diagnostic(
+    /// Authorize diagnostics before releasing the broker lock for forwarding.
+    ///
+    /// For wire parity, the upload source is keyed by the caller-supplied
+    /// `install_pub`; the grant is not bound to that key. Deletion verifies
+    /// ownership with an Ed25519 signature. Key-bound upload grants would
+    /// require a coordinated protocol change.
+    pub fn begin_diagnostic<'a>(
         &self,
         token: &str,
-        payload: &[u8],
+        install_pub: &[u8; 32],
         consent: diagnostics_policy::Consent,
-        purpose: diagnostics_policy::Purpose,
+        kind: DiagnosticKind<'a>,
         clock: &impl InstantSource,
-    ) -> Result<(), BrokerError> {
+    ) -> Result<PendingDiagnostic<'a, D>, BrokerError> {
         let scoped = self.require_scope(token, Scope::Diagnostics, clock)?;
         let profile = match scoped.protection {
             ProtectionClass::VerifiedAdult => diagnostics_policy::ProfileKind::Adult,
             _ => diagnostics_policy::ProfileKind::Child,
         };
+        let purpose = match kind {
+            DiagnosticKind::Crash { .. } => diagnostics_policy::Purpose::CrashArtifacts,
+            _ => diagnostics_policy::Purpose::GameplayLogs,
+        };
         if !diagnostics_policy::may_collect(profile, consent, purpose) {
             return Err(BrokerError::MissingScope(Scope::Diagnostics));
         }
-        self.detritus.forward(payload)?;
-        Ok(())
+        Ok(PendingDiagnostic {
+            detritus: self.detritus_client(),
+            handle: install::source_handle(&self.config.diagnostics_namespace, install_pub),
+            platform: platform_name(scoped.platform),
+            project: Arc::clone(&self.config.detritus_project),
+            kind,
+        })
     }
 }
