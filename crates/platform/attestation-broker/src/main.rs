@@ -370,6 +370,11 @@ fn parse_report(value: &serde_json::Value) -> Option<trust_safety::SignedReport>
 const MAX_BODY_BYTES: usize = 1_048_576;
 /// Includes the JSON wrapper and base64 expansion of the binary crash payload.
 const MAX_FORWARD_BODY_BYTES: usize = 16 * MAX_BODY_BYTES;
+/// Bound large bodies independently of the connection limit, including while
+/// their decoded payloads are forwarded. Reject rather than queue at capacity.
+const MAX_FORWARD_REQUESTS: usize = 4;
+static FORWARD_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(MAX_FORWARD_REQUESTS);
 /// Per-connection deadline: slow readers cannot hold slots forever.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Concurrent connection bound: excess connections are dropped at accept.
@@ -602,7 +607,15 @@ async fn serve(
         .and_then(|name| req.headers().get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok());
     let caller = client_ip(peer.ip(), forwarded);
-    let body_limit = if method == "POST" && path == "/v1/diagnostics/forward" {
+    let forward_permit = if method == "POST" && path == "/v1/diagnostics/forward" {
+        match FORWARD_SLOTS.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => return json_reply(503, serde_json::json!({"error": "diagnostics busy"})),
+        }
+    } else {
+        None
+    };
+    let body_limit = if forward_permit.is_some() {
         MAX_FORWARD_BODY_BYTES
     } else {
         MAX_BODY_BYTES

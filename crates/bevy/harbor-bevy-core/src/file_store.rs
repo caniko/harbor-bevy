@@ -71,6 +71,7 @@ impl FileStore {
     ///
     /// Syncs the file and, on Unix, the directory entries. A disabled store
     /// does nothing; use [`Self::set_durable`] to require persistence.
+    /// Archives larger than 64 MiB are rejected before replacing the old value.
     pub fn set<T>(&self, key: &str, value: &T) -> Result<(), FileStoreError>
     where
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, Error>>,
@@ -95,6 +96,9 @@ impl FileStore {
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, Error>>,
     {
         let bytes = rkyv::to_bytes::<Error>(value).map_err(FileStoreError::Serialize)?;
+        if bytes.len() > DEFAULT_MAX_BYTES {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "archive exceeds 64 MiB").into());
+        }
         create_dir_all_synced(parent_dir(path))?;
         let temporary = path.with_file_name(format!(".store-{}.tmp", uuid::Uuid::new_v4()));
         write_then_rename(&temporary, path, &bytes, |temporary| {

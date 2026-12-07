@@ -44,6 +44,19 @@ fn store_roundtrips_replaces_and_removes_typed_data() {
 }
 
 #[test]
+fn oversized_archive_does_not_replace_the_previous_value() {
+    let scratch = Scratch::new();
+    let store = FileStore::from_dir(&scratch.0);
+    store.set("key", &42_u32).unwrap();
+    let oversized = vec![0_u8; 64 * 1024 * 1024];
+    assert!(matches!(
+        store.set_durable("key", &oversized),
+        Err(FileStoreError::Io(err)) if err.kind() == std::io::ErrorKind::InvalidInput
+    ));
+    assert_eq!(store.get::<u32>("key").unwrap(), 42);
+}
+
+#[test]
 fn invalid_keys_are_rejected_without_io() {
     let scratch = Scratch::new();
     let root = scratch.0.join("store");

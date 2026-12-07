@@ -27,14 +27,19 @@ fn bundled_roots_builder() -> reqwest::ClientBuilder {
 }
 
 /// Build a client with platform roots, falling back to bundled Mozilla roots
-/// if an unconfigured platform client also fails. Android always uses bundled
+/// only when the default platform store cannot load. Explicit `SSL_CERT_FILE`
+/// or `SSL_CERT_DIR` overrides never fall back. Android always uses bundled
 /// roots. `configure` may run twice and must apply the same settings each time.
 pub fn build(
     mut configure: impl FnMut(reqwest::ClientBuilder) -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, reqwest::Error> {
     let result = configure(builder()).build();
     #[cfg(not(target_os = "android"))]
-    if result.is_err() && platform_builder().build().is_err() {
+    if result.is_err()
+        && std::env::var_os("SSL_CERT_FILE").is_none()
+        && std::env::var_os("SSL_CERT_DIR").is_none()
+        && platform_builder().build().is_err()
+    {
         return configure(bundled_roots_builder()).build();
     }
     result
@@ -74,26 +79,15 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn builds_without_a_system_ca_store() {
+    fn explicit_empty_ca_store_does_not_fall_back() {
         const CHILD: &str = "HARBOR_HTTP_CLIENT_EMPTY_CA_STORE_TEST";
         if std::env::var_os(CHILD).is_some() {
-            assert!(
-                super::builder().build().is_err(),
-                "fixture must hide system roots"
-            );
-            super::client().expect("client builds with bundled roots");
-            let err = super::build(|builder| {
-                builder
-                    .tls_version_min(reqwest::tls::Version::TLS_1_3)
-                    .tls_version_max(reqwest::tls::Version::TLS_1_2)
-            })
-            .expect_err("fallback must preserve caller settings");
-            assert!(super::error_chain(&err).contains("empty supported tls versions"));
+            assert!(super::client().is_err(), "explicit CA roots must not fall back");
             return;
         }
 
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::builds_without_a_system_ca_store"])
+            .args(["--exact", "tests::explicit_empty_ca_store_does_not_fall_back"])
             .env(CHILD, "1")
             .env("SSL_CERT_FILE", "/dev/null")
             .env("SSL_CERT_DIR", "/dev/null")

@@ -196,6 +196,7 @@ fn file_queues_survive_reopen() {
             }
         })
     );
+    drop(queue);
     let sink = FileReportSink::open(reports).expect("reopens");
     let mut queue = DeletionQueue::open(deletions.clone()).expect("reopens");
     assert_eq!(sink.reports().len(), 1);
@@ -203,6 +204,7 @@ fn file_queues_survive_reopen() {
     trust_safety::verify_report(&sink.reports()[0].report).expect("verifies");
     assert_eq!(queue.records()[&handle].done_at, Some(NOW));
     queue.repurge(NOW + 1).unwrap();
+    drop(queue);
     let queue = DeletionQueue::open(deletions).unwrap();
     assert_eq!(queue.records()[&handle].done_at, None);
     assert_eq!(queue.records()[&handle].next_attempt, NOW + 1);
@@ -606,14 +608,17 @@ fn a_forward_that_finishes_after_the_purge_rearms_the_persisted_tombstone() {
         );
         // A process crash before the reply must not leave a completed record
         // on disk: the upstream upload might already have written new data.
-        let on_disk = DeletionQueue::open(path.clone()).unwrap();
-        assert_eq!(on_disk.records()[&handle].done_at, None);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk[handle.to_string()].get("done_at"), Some(&serde_json::Value::Null));
         release.send(()).unwrap();
         assert_eq!(upload.join().unwrap(), Err(BrokerError::Gone));
     });
-    let stored = DeletionQueue::open(path).unwrap();
-    assert_eq!(stored.records()[&handle].done_at, None);
-    assert_eq!(stored.records()[&handle].next_attempt, NOW + 2);
+    let stored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let record = &stored[handle.to_string()];
+    assert_eq!(record.get("done_at"), Some(&serde_json::Value::Null));
+    assert_eq!(record["next_attempt"], NOW + 2);
     run_deletion_tick(&queue, &*broker.detritus_client(), NOW + 2).unwrap();
     assert_eq!(
         queue.lock().unwrap().records()[&handle].done_at,

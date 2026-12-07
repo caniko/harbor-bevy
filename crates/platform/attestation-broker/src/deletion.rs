@@ -32,6 +32,8 @@ pub struct DeletionRecord {
 
 pub struct DeletionQueue {
     path: Option<PathBuf>,
+    // Lock a separate inode: saving atomically replaces the data file.
+    _writer_lock: Option<fs::File>,
     records: BTreeMap<Uuid, DeletionRecord>,
     capacity: usize,
     active_forwards: HashMap<Uuid, usize>,
@@ -43,6 +45,7 @@ impl Default for DeletionQueue {
     fn default() -> Self {
         Self {
             path: None,
+            _writer_lock: None,
             records: BTreeMap::new(),
             capacity: MAX_DELETION_RECORDS,
             active_forwards: HashMap::new(),
@@ -52,6 +55,7 @@ impl Default for DeletionQueue {
 }
 
 impl DeletionQueue {
+    /// Open a writable queue, refusing to share its snapshot with another writer.
     pub fn open(path: PathBuf) -> io::Result<Self> {
         Self::open_with_dir_sync(path, |dir| {
             #[cfg(unix)]
@@ -68,16 +72,28 @@ impl DeletionQueue {
         path: PathBuf,
         mut sync_existing_dir: impl FnMut(&Path) -> io::Result<()>,
     ) -> io::Result<Self> {
+        create_state_dir_all(parent_dir(&path))?;
+        let mut lock_path = path.as_os_str().to_os_string();
+        lock_path.push(".lock");
+        let writer_lock = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)?;
+        writer_lock.try_lock().map_err(|error| match error {
+            std::fs::TryLockError::WouldBlock => {
+                io::Error::new(io::ErrorKind::WouldBlock, "deletion queue already has a writer")
+            }
+            std::fs::TryLockError::Error(error) => error,
+        })?;
         let mut queue = Self {
             path: Some(path.clone()),
+            _writer_lock: Some(writer_lock),
             ..Self::default()
         };
         let file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                create_state_dir_all(parent_dir(&path))?;
-                return Ok(queue);
-            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(queue),
             Err(err) => return Err(err),
         };
         let records =
@@ -680,6 +696,11 @@ mod tests {
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         let handle = Uuid::from_u128(1);
         queue.enqueue(handle, 10, 20).unwrap();
+        assert!(matches!(
+            DeletionQueue::open(path.clone()),
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(queue);
         assert!(
             DeletionQueue::open(path)
                 .unwrap()
