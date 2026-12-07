@@ -610,12 +610,14 @@ fn a_forward_that_finishes_after_the_purge_rearms_the_persisted_tombstone() {
         // on disk: the upstream upload might already have written new data.
         let on_disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(on_disk[handle.to_string()].get("done_at"), Some(&serde_json::Value::Null));
+        assert_eq!(
+            on_disk[handle.to_string()].get("done_at"),
+            Some(&serde_json::Value::Null)
+        );
         release.send(()).unwrap();
         assert_eq!(upload.join().unwrap(), Err(BrokerError::Gone));
     });
-    let stored: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let record = &stored[handle.to_string()];
     assert_eq!(record.get("done_at"), Some(&serde_json::Value::Null));
     assert_eq!(record["next_attempt"], NOW + 2);

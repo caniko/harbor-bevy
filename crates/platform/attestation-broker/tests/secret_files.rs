@@ -121,7 +121,7 @@ async fn repurge_flag_rearms_a_completed_record_before_the_first_tick() {
         serde_json::json!({(handle.to_string()): record}).to_string(),
     )
     .unwrap();
-    let _broker = BrokerProcess(
+    let broker = BrokerProcess(
         std::process::Command::new(env!("CARGO_BIN_EXE_attestation-broker"))
             .args([
                 "--steam-app-id",
@@ -154,6 +154,8 @@ async fn repurge_flag_rearms_a_completed_record_before_the_first_tick() {
     tokio::time::timeout(Duration::from_secs(5), started.notified())
         .await
         .unwrap();
+    // The running broker owns the queue's exclusive writer lock.
+    drop(broker);
     let queue = DeletionQueue::open(file).unwrap();
     let stored = queue.records()[&handle];
     assert_eq!(stored.done_at, None);

@@ -60,7 +60,8 @@ fn ack_selective_ranges_merge_and_replay_exhausts() {
     for seq in [4, 2, 3] {
         assert!(ack.observe(seq).unwrap());
     }
-    assert_eq!(ack.snapshot().selective, [2..=4]);
+    let merged = 2..=4;
+    assert_eq!(ack.snapshot().selective, std::slice::from_ref(&merged));
     assert!(ack.observe(1).unwrap());
     assert_eq!(
         ack.snapshot(),

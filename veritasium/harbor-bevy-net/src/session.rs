@@ -1,5 +1,10 @@
 //! Bounded typed ingress and the session actor's transport lifetime.
 
+#![expect(
+    clippy::unused_async_trait_impl,
+    reason = "Piying's Actor derive emits an async hook, and the message handler defers dispatch until polled"
+)]
+
 use std::{
     collections::{HashSet, VecDeque},
     marker::PhantomData,
@@ -438,6 +443,10 @@ pub enum SessionStartError {
 
 /// Start the actor in the transport's pre-run hook and attach its teardown
 /// before returning the resource. Insert the ingress in the app before polling.
+#[expect(
+    clippy::result_large_err,
+    reason = "Session startup is infrequent and preserves the public, typed transport error"
+)]
 pub fn spawn_session<R: SessionRouter>(
     config: &NetConfig,
     transport: TransportType,
@@ -473,12 +482,12 @@ pub fn spawn_session<R: SessionRouter>(
         Some(keypair),
         Some(Box::new(move |peer_id| {
             match register(peer_id, Box::new(router), domain, capacity, hook_ingress) {
-                Ok(registration) => {
+                Some(registration) => {
                     let _ = tx.send(Ok(registration.teardown.clone()));
                     Some(Box::pin(registration.shutdown()))
                 }
-                Err(error) => {
-                    let _ = tx.send(Err(error));
+                None => {
+                    let _ = tx.send(Err(SessionStartError::AlreadyAttached));
                     None
                 }
             }
@@ -507,14 +516,14 @@ fn register(
     domain: String,
     capacity: usize,
     ingress: SessionIngressHandle,
-) -> Result<SessionRegistration, SessionStartError> {
+) -> Option<SessionRegistration> {
     let id = ActorId::new_with_peer_id(SESSION_ACTOR_SEQUENCE, recipient);
     if !SESSION_ACTORS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .insert(id)
     {
-        return Err(SessionStartError::AlreadyAttached);
+        return None;
     }
     let prepared = SessionActor::prepare_with_mailbox(piying::mailbox::bounded(capacity));
     let actor = prepared.actor_ref().clone();
@@ -525,7 +534,7 @@ fn register(
         recipient,
         domain,
     });
-    Ok(SessionRegistration {
+    Some(SessionRegistration {
         id,
         actor,
         task,

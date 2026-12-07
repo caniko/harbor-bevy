@@ -81,9 +81,10 @@ impl DeletionQueue {
             .truncate(false)
             .open(lock_path)?;
         writer_lock.try_lock().map_err(|error| match error {
-            std::fs::TryLockError::WouldBlock => {
-                io::Error::new(io::ErrorKind::WouldBlock, "deletion queue already has a writer")
-            }
+            std::fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "deletion queue already has a writer",
+            ),
             std::fs::TryLockError::Error(error) => error,
         })?;
         let mut queue = Self {

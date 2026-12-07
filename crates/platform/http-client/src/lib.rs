@@ -82,12 +82,18 @@ mod tests {
     fn explicit_empty_ca_store_does_not_fall_back() {
         const CHILD: &str = "HARBOR_HTTP_CLIENT_EMPTY_CA_STORE_TEST";
         if std::env::var_os(CHILD).is_some() {
-            assert!(super::client().is_err(), "explicit CA roots must not fall back");
+            assert!(
+                super::client().is_err(),
+                "explicit CA roots must not fall back"
+            );
             return;
         }
 
         let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::explicit_empty_ca_store_does_not_fall_back"])
+            .args([
+                "--exact",
+                "tests::explicit_empty_ca_store_does_not_fall_back",
+            ])
             .env(CHILD, "1")
             .env("SSL_CERT_FILE", "/dev/null")
             .env("SSL_CERT_DIR", "/dev/null")
