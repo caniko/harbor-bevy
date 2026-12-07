@@ -861,6 +861,8 @@ mod tests {
     use wiremock::matchers::{body_json, header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
+    mod purge_fence;
+
     fn ip(text: &str) -> IpAddr {
         text.parse().expect("ip literal")
     }
@@ -919,12 +921,6 @@ mod tests {
 
     impl Routes {
         fn new(url: String) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let secrets = EnvSecrets {
-                steam_api_key: None,
-                token_hmac_key: Some(TEST_HMAC_KEY.to_vec()),
-                detritus_bearer: Some("test-detritus".into()),
-            };
             let detritus = ReqwestDetritus {
                 client: http_client::client().unwrap(),
                 grpc: http_client::build(reqwest::ClientBuilder::http2_prior_knowledge).unwrap(),
@@ -932,6 +928,17 @@ mod tests {
                 url: url.clone(),
                 bearer: "test-detritus".into(),
                 project: PROJECT.into(),
+            };
+            Self::with_detritus(detritus)
+        }
+
+        fn with_detritus(detritus: ReqwestDetritus) -> Self {
+            let url = detritus.url.clone();
+            let dir = tempfile::tempdir().unwrap();
+            let secrets = EnvSecrets {
+                steam_api_key: None,
+                token_hmac_key: Some(TEST_HMAC_KEY.to_vec()),
+                detritus_bearer: Some(detritus.bearer.clone()),
             };
             let broker = Broker::new(config(url), &secrets, None, detritus).unwrap();
             Self {
