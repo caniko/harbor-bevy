@@ -420,6 +420,41 @@ fn only_the_named_install_can_delete_and_replay_never_extends_its_deadline() {
 }
 
 #[test]
+fn new_handle_quota_is_per_attested_subject_and_retries_are_free() {
+    let mut broker = broker();
+    let token = broker
+        .attest_steam(&ticket(), None, &ClockAt(NOW))
+        .unwrap()
+        .token;
+    let mut other = Broker::new(
+        config(),
+        &secrets(),
+        steam_api(steam_ok().replace("76561198000000001", "76561198000000002")),
+        FakeDetritus::default(),
+    )
+    .unwrap();
+    let other_token = other
+        .attest_steam(&ticket(), None, &ClockAt(NOW))
+        .unwrap()
+        .token;
+    let queue = Mutex::new(DeletionQueue::default());
+    let submit = |token, seed| {
+        let (request, signature) = deletion(seed, NOW);
+        broker.submit_deletion(token, &request, &signature, &queue, &ClockAt(NOW))
+    };
+    let deadline = submit(&token, 1).unwrap();
+    for _ in 0..16 {
+        assert_eq!(submit(&token, 1), Ok(deadline));
+    }
+    for seed in 2..=16 {
+        submit(&token, seed).unwrap();
+    }
+    assert_eq!(submit(&token, 17), Err(BrokerError::RateLimited));
+    assert_eq!(submit(&token, 1), Ok(deadline));
+    assert_eq!(submit(&other_token, 17), Ok(deadline));
+}
+
+#[test]
 fn signed_zero_timestamp_is_clamped_and_tombstone_lives_until_receipt_plus_retention() {
     let mut broker = broker();
     let token = broker

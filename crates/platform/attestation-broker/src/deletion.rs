@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use platform_attestation::IssuedNonces;
-use serde::{Deserialize, Serialize, Serializer as _};
+use platform_attestation::{IssuedNonces, caller_bucket};
+use serde::de::{self, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer as _};
 use uuid::Uuid;
 
 use crate::install::{DELETION_RETENTION_SECS, clamped_requested_at, deletion_deadline};
@@ -18,8 +19,11 @@ pub const DELETION_QUEUE_FILENAME: &str = "install-deletions.json";
 pub const MAX_DELETION_RECORDS: usize = 100_000;
 pub const DELETION_TICK_SECS: u64 = 60;
 const DAY_SECS: u64 = 86_400;
+const MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY: usize = 16;
+const MAX_DELETION_SUBJECTS_PER_DAY: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeletionRecord {
     pub handle: Uuid,
     pub requested_at: u64,
@@ -30,12 +34,34 @@ pub struct DeletionRecord {
     pub next_attempt: u64,
 }
 
+/// A verified request that can be persisted independently of the broker.
+pub struct AuthorizedDeletion {
+    pub(crate) subject: String,
+    pub(crate) handle: Uuid,
+    pub(crate) requested_at: u64,
+    pub(crate) received_at: u64,
+}
+
+impl AuthorizedDeletion {
+    /// Persist the request, or return the original deadline for a retained handle.
+    pub fn enqueue(self, queue: &Mutex<DeletionQueue>) -> Result<u64, BrokerError> {
+        queue.lock().map_err(|_| BrokerError::Storage)?.enqueue(
+            self.subject,
+            self.handle,
+            self.requested_at,
+            self.received_at,
+        )
+    }
+}
+
 pub struct DeletionQueue {
     path: Option<PathBuf>,
     // Lock a separate inode: saving atomically replaces the data file.
     _writer_lock: Option<fs::File>,
     records: BTreeMap<Uuid, DeletionRecord>,
     capacity: usize,
+    subject_day: u64,
+    subject_counts: HashMap<String, usize>,
     active_forwards: HashMap<Uuid, usize>,
     // A repurge or late forward invalidates a purge that already left the lock.
     purging: HashMap<Uuid, bool>,
@@ -48,6 +74,8 @@ impl Default for DeletionQueue {
             _writer_lock: None,
             records: BTreeMap::new(),
             capacity: MAX_DELETION_RECORDS,
+            subject_day: 0,
+            subject_counts: HashMap::new(),
             active_forwards: HashMap::new(),
             purging: HashMap::new(),
         }
@@ -103,8 +131,12 @@ impl DeletionQueue {
             }
             Err(err) => return Err(err),
         };
-        let records =
-            serde_json::from_reader::<_, BTreeMap<Uuid, DeletionRecord>>(io::BufReader::new(file))?;
+        let QueueSnapshot::Installations(records) = read_snapshot(file, false)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected installation map",
+            ));
+        };
         validate_queue_records(&records, queue.capacity)?;
         // Finish durability for a persisted queue if the previous process died
         // between rename and directory sync, before retries can acknowledge it.
@@ -163,6 +195,7 @@ impl DeletionQueue {
 
     pub(crate) fn enqueue(
         &mut self,
+        subject: String,
         handle: Uuid,
         requested_at: u64,
         received_at: u64,
@@ -178,6 +211,20 @@ impl DeletionQueue {
             );
             return Err(BrokerError::ServiceUnavailable);
         }
+        let day = received_at / DAY_SECS;
+        if day > self.subject_day {
+            self.subject_day = day;
+            self.subject_counts.clear();
+        }
+        match self.subject_counts.get(&subject) {
+            Some(&count) if count >= MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY => {
+                return Err(BrokerError::RateLimited);
+            }
+            None if self.subject_counts.len() >= MAX_DELETION_SUBJECTS_PER_DAY => {
+                return Err(BrokerError::RateLimited);
+            }
+            _ => {}
+        }
         let record = DeletionRecord {
             handle,
             requested_at: clamped_requested_at(requested_at, received_at),
@@ -188,6 +235,7 @@ impl DeletionQueue {
             next_attempt: received_at,
         };
         self.replace(record)?;
+        *self.subject_counts.entry(subject).or_default() += 1;
         Ok(record.deadline)
     }
 
@@ -269,18 +317,81 @@ impl DeletionQueue {
 
 const PRIOR_DELETION_QUEUE_FILENAME: &str = "deletions.json";
 
-#[derive(Deserialize)]
-struct LegacySubjectDeletionRecord {
-    #[expect(
-        dead_code,
-        reason = "validated only to identify legacy subject-bound arrays"
-    )]
-    subject: String,
-    #[expect(
-        dead_code,
-        reason = "validated only to identify legacy subject-bound arrays"
-    )]
-    deadline: u64,
+enum QueueSnapshot {
+    Installations(BTreeMap<Uuid, DeletionRecord>),
+    Legacy(usize),
+}
+
+struct SnapshotVisitor;
+
+impl<'de> Visitor<'de> for SnapshotVisitor {
+    type Value = QueueSnapshot;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a UUID-keyed deletion map or legacy subject array")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut records = BTreeMap::new();
+        while let Some(handle) = map.next_key::<Uuid>()? {
+            let std::collections::btree_map::Entry::Vacant(entry) = records.entry(handle) else {
+                return Err(de::Error::custom("duplicate deletion handle"));
+            };
+            entry.insert(map.next_value()?);
+        }
+        Ok(QueueSnapshot::Installations(records))
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        let mut count = 0;
+        while seq.next_element::<LegacySubjectObject>()?.is_some() {
+            count += 1;
+        }
+        Ok(QueueSnapshot::Legacy(count))
+    }
+}
+
+struct LegacySubjectObject;
+
+impl<'de> Deserialize<'de> for LegacySubjectObject {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor;
+
+        impl<'de> Visitor<'de> for ObjectVisitor {
+            type Value = LegacySubjectObject;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a legacy subject deletion object")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, map: M) -> Result<Self::Value, M::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    #[serde(rename = "subject")]
+                    _subject: String,
+                    #[serde(rename = "deadline")]
+                    _deadline: u64,
+                }
+
+                Fields::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(LegacySubjectObject)
+            }
+        }
+
+        deserializer.deserialize_map(ObjectVisitor)
+    }
+}
+
+fn read_snapshot(file: fs::File, allow_legacy: bool) -> io::Result<QueueSnapshot> {
+    let mut deserializer = serde_json::Deserializer::from_reader(io::BufReader::new(file));
+    let snapshot = if allow_legacy {
+        deserializer.deserialize_any(SnapshotVisitor)?
+    } else {
+        deserializer.deserialize_map(SnapshotVisitor)?
+    };
+    deserializer.end()?;
+    Ok(snapshot)
 }
 
 fn validate_queue_records(
@@ -309,32 +420,18 @@ fn import_prior_installation_queue(
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    let value: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))?;
-    match value {
-        // Legacy subject-bound arrays belong to an older schema; leave valid
-        // object-entry arrays untouched and fail closed on malformed arrays.
-        serde_json::Value::Array(entries) => {
-            if !entries.iter().all(serde_json::Value::is_object) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "invalid prior deletion queue",
-                ));
-            }
-            let _: Vec<LegacySubjectDeletionRecord> =
-                serde_json::from_value(serde_json::Value::Array(entries))
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    match read_snapshot(file, true)? {
+        QueueSnapshot::Legacy(entries) => {
+            tracing::warn!(
+                entries,
+                "leaving legacy subject-bound deletions.json untouched"
+            );
             Ok(None)
         }
-        serde_json::Value::Object(_) => {
-            let records: BTreeMap<Uuid, DeletionRecord> = serde_json::from_value(value)
-                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        QueueSnapshot::Installations(records) => {
             validate_queue_records(&records, capacity)?;
             Ok(Some(records))
         }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid prior deletion queue",
-        )),
     }
 }
 
@@ -475,13 +572,7 @@ pub(crate) struct DeletionRateLimit {
 
 impl DeletionRateLimit {
     pub(crate) fn admit(&mut self, caller: IpAddr, now: u64) -> Result<(), BrokerError> {
-        let caller = match caller {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
-                || IpAddr::V6(Ipv6Addr::from(u128::from(v6) & !u128::from(u64::MAX))),
-                IpAddr::V4,
-            ),
-            v4 => v4,
-        };
+        let caller = caller_bucket(caller);
         let live = |started| now.saturating_sub(started) < IssuedNonces::CALLER_WINDOW_SECS;
         if self.last_sweep != Some(now) {
             self.callers.retain(|_, (start, _)| live(*start));
@@ -571,16 +662,48 @@ mod tests {
             ..Default::default()
         };
         let handle = Uuid::from_u128(1);
-        let deadline = queue.enqueue(handle, 100, 50).unwrap();
+        let deadline = queue.enqueue("subject".into(), handle, 100, 50).unwrap();
         assert_eq!(queue.records()[&handle].requested_at, 50);
-        let err = queue.enqueue(Uuid::from_u128(2), 10, 10).unwrap_err();
+        let err = queue
+            .enqueue("subject".into(), Uuid::from_u128(2), 10, 10)
+            .unwrap_err();
         assert_eq!(err, BrokerError::ServiceUnavailable);
         assert_eq!(err.http_status(), 503);
-        assert_eq!(queue.enqueue(handle, 100, 60).unwrap(), deadline);
+        assert_eq!(
+            queue.enqueue("subject".into(), handle, 100, 60).unwrap(),
+            deadline
+        );
         assert_eq!(queue.records().len(), 1);
         let late = DELETION_RETENTION_SECS + 100;
-        assert_eq!(queue.enqueue(handle, 100, late).unwrap(), deadline);
+        assert_eq!(
+            queue.enqueue("subject".into(), handle, 100, late).unwrap(),
+            deadline
+        );
         assert_eq!(queue.records()[&handle].requested_at, 50);
+    }
+
+    #[test]
+    fn failed_enqueue_rolls_back_the_record_without_spending_subject_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DELETION_QUEUE_FILENAME);
+        let mut queue = DeletionQueue::open(path.clone()).unwrap();
+        fs::create_dir(&path).unwrap();
+        let enqueue = |queue: &mut DeletionQueue, n| {
+            queue.enqueue("subject".into(), Uuid::from_u128(n as u128), 0, 0)
+        };
+        assert_eq!(enqueue(&mut queue, 1_usize), Err(BrokerError::Storage));
+        assert!(queue.records().is_empty());
+        fs::remove_dir(&path).unwrap();
+        for n in 1..=MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY {
+            enqueue(&mut queue, n).unwrap();
+        }
+        assert_eq!(
+            enqueue(&mut queue, MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY + 1),
+            Err(BrokerError::RateLimited)
+        );
+        queue
+            .enqueue("subject".into(), Uuid::from_u128(100), 0, DAY_SECS)
+            .unwrap();
     }
 
     #[test]
@@ -594,13 +717,13 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .enqueue(handle, requested_at, received_at)
+            .enqueue("subject".into(), handle, requested_at, received_at)
             .unwrap();
         run_deletion_tick(&queue, &detritus, received_at).unwrap();
         queue
             .lock()
             .unwrap()
-            .enqueue(pending, requested_at, received_at + 1)
+            .enqueue("subject".into(), pending, requested_at, received_at + 1)
             .unwrap();
         detritus.fail.store(true, Ordering::Relaxed);
         let mut now = received_at + 1;
@@ -636,7 +759,11 @@ mod tests {
         let handle = Uuid::from_u128(1);
         let queue = Mutex::new(DeletionQueue::default());
         queue.lock().unwrap().start_forward(handle).unwrap();
-        queue.lock().unwrap().enqueue(handle, 100, 100).unwrap();
+        queue
+            .lock()
+            .unwrap()
+            .enqueue("subject".into(), handle, 100, 100)
+            .unwrap();
         let detritus = OnPurge(|handle| {
             let mut queue = queue.try_lock().expect("purge does not hold queue lock");
             assert_eq!(queue.finish_forward(handle, 100), Err(BrokerError::Gone));
@@ -649,7 +776,11 @@ mod tests {
     fn retry_preserves_backoff_and_does_not_invalidate_an_in_flight_purge() {
         let handle = Uuid::from_u128(1);
         let queue = Mutex::new(DeletionQueue::default());
-        let deadline = queue.lock().unwrap().enqueue(handle, 90, 100).unwrap();
+        let deadline = queue
+            .lock()
+            .unwrap()
+            .enqueue("subject".into(), handle, 90, 100)
+            .unwrap();
         let failing = FakeDetritus::default();
         failing.fail.store(true, Ordering::Relaxed);
         run_deletion_tick(&queue, &failing, 100).unwrap();
@@ -657,14 +788,20 @@ mod tests {
             let mut queue = queue.lock().unwrap();
             let backed_off = queue.records()[&handle];
             assert_eq!(backed_off.attempts, 1);
-            assert_eq!(queue.enqueue(handle, 90, 101).unwrap(), deadline);
+            assert_eq!(
+                queue.enqueue("subject".into(), handle, 90, 101).unwrap(),
+                deadline
+            );
             assert_eq!(queue.records()[&handle], backed_off);
             backed_off
         };
         let due = backed_off.next_attempt;
         let detritus = OnPurge(|handle| {
             let mut queue = queue.try_lock().expect("purge does not hold queue lock");
-            assert_eq!(queue.enqueue(handle, 90, due).unwrap(), deadline);
+            assert_eq!(
+                queue.enqueue("subject".into(), handle, 90, due).unwrap(),
+                deadline
+            );
         });
         run_deletion_tick(&queue, &detritus, due).unwrap();
         assert_eq!(
@@ -682,7 +819,11 @@ mod tests {
         let now = DELETION_RETENTION_SECS + 100;
         let handle = Uuid::from_u128(1);
         let queue = Mutex::new(DeletionQueue::default());
-        queue.lock().unwrap().enqueue(handle, 0, now).unwrap();
+        queue
+            .lock()
+            .unwrap()
+            .enqueue("subject".into(), handle, 0, now)
+            .unwrap();
         let detritus = FakeDetritus::default();
         detritus.fail.store(true, Ordering::Relaxed);
 
@@ -730,12 +871,20 @@ mod tests {
         let now = DELETION_RETENTION_SECS + 100;
         let first = Uuid::from_u128(1);
         let queue = Mutex::new(DeletionQueue::default());
-        queue.lock().unwrap().enqueue(first, now, now).unwrap();
+        queue
+            .lock()
+            .unwrap()
+            .enqueue("subject".into(), first, now, now)
+            .unwrap();
         let detritus = OnPurge(|handle| {
             assert_eq!(handle, first);
             let mut queue = queue.lock().unwrap();
-            queue.enqueue(Uuid::from_u128(2), 0, now).unwrap();
-            queue.enqueue(Uuid::from_u128(3), 0, now + 1).unwrap();
+            queue
+                .enqueue("subject".into(), Uuid::from_u128(2), 0, now)
+                .unwrap();
+            queue
+                .enqueue("subject".into(), Uuid::from_u128(3), 0, now + 1)
+                .unwrap();
         });
         let log = capture_trace(|| run_deletion_tick(&queue, &detritus, now).unwrap());
         assert!(log.is_empty(), "{log}");
@@ -766,7 +915,7 @@ mod tests {
         let path = dir.path().join(DELETION_QUEUE_FILENAME);
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         let handle = Uuid::from_u128(1);
-        queue.enqueue(handle, 10, 20).unwrap();
+        queue.enqueue("subject".into(), handle, 10, 20).unwrap();
         assert!(matches!(
             DeletionQueue::open(path.clone()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
@@ -852,6 +1001,55 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_fields_and_equivalent_uuid_keys_leave_snapshots_untouched() {
+        const HANDLE: &str = "01234567-abcd-0000-0000-000000000001";
+        const UPPERCASE: &str = "01234567-ABCD-0000-0000-000000000001";
+        let record = format!(
+            r#"{{"handle":"{HANDLE}","requested_at":10,"received_at":20,"deadline":30,"done_at":null,"attempts":0,"next_attempt":20}}"#
+        );
+        let duplicate_field = record.replace(r#""done_at":null"#, r#""done_at":null,"done_at":21"#);
+        for payload in [
+            format!(r#"{{"{HANDLE}":{duplicate_field}}}"#),
+            format!(r#"{{"{HANDLE}":{record},"{UPPERCASE}":{record}}}"#),
+            format!(r#"{{"{HANDLE}":{record},"{HANDLE}":{record}}}"#),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let installed = dir.path().join(DELETION_QUEUE_FILENAME);
+            let prior = dir.path().join(PRIOR_DELETION_QUEUE_FILENAME);
+            fs::write(&prior, &payload).unwrap();
+            assert!(
+                matches!(DeletionQueue::open(installed.clone()), Err(err) if err.kind() == io::ErrorKind::InvalidData)
+            );
+            assert_eq!(fs::read(&prior).unwrap(), payload.as_bytes());
+            assert!(
+                !installed.exists(),
+                "rejected cutover must not create a snapshot"
+            );
+
+            fs::write(&installed, &payload).unwrap();
+            assert!(
+                matches!(DeletionQueue::open(installed.clone()), Err(err) if err.kind() == io::ErrorKind::InvalidData)
+            );
+            assert_eq!(fs::read(&installed).unwrap(), payload.as_bytes());
+            assert_eq!(fs::read(&prior).unwrap(), payload.as_bytes());
+        }
+    }
+
+    #[test]
+    fn duplicate_legacy_subject_field_rejects_cutover_without_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let prior = dir.path().join(PRIOR_DELETION_QUEUE_FILENAME);
+        let installed = dir.path().join(DELETION_QUEUE_FILENAME);
+        let payload = br#"[{"subject":"original","subject":"duplicate","deadline":12}]"#;
+        fs::write(&prior, payload).unwrap();
+        assert!(
+            matches!(DeletionQueue::open(installed.clone()), Err(err) if err.kind() == io::ErrorKind::InvalidData)
+        );
+        assert_eq!(fs::read(&prior).unwrap(), payload);
+        assert!(!installed.exists());
+    }
+
+    #[test]
     fn open_creates_nested_state_directories_before_first_enqueue() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state").join("broker");
@@ -859,7 +1057,7 @@ mod tests {
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         assert!(state.is_dir());
         let handle = Uuid::from_u128(1);
-        let deadline = queue.enqueue(handle, 10, 20).unwrap();
+        let deadline = queue.enqueue("subject".into(), handle, 10, 20).unwrap();
         drop(queue);
         assert_eq!(
             DeletionQueue::open(path).unwrap().records()[&handle].deadline,
@@ -893,7 +1091,7 @@ mod tests {
         let path = dir.path().join(DELETION_QUEUE_FILENAME);
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         let handle = Uuid::from_u128(9);
-        queue.enqueue(handle, 10, 20).unwrap();
+        queue.enqueue("subject".into(), handle, 10, 20).unwrap();
         drop(queue);
 
         let mut synced = Vec::new();

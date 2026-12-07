@@ -67,6 +67,73 @@ fn both_play_policy_flags_are_required_without_environment() {
     }
 }
 
+#[test]
+fn losing_state_writer_does_not_prune_reports() {
+    use attestation_broker::{DELETION_QUEUE_FILENAME, DeletionQueue, FileReportSink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let writer = DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap();
+    let reports = dir.path().join("reports.json");
+    let mut sink = FileReportSink::open(reports.clone()).unwrap();
+    let report = trust_safety::sign_report_with_seed(
+        trust_safety::SafetyReport {
+            reason: trust_safety::ReportReason::AbusiveConduct,
+            evidence: trust_safety::BoundedEvidence {
+                peer_id: vec![1],
+                match_id: None,
+                mode: None,
+                preset_message: None,
+                timestamp: 0,
+            },
+            reporter: trust_safety::PeerIdentity(vec![2]),
+            target: trust_safety::PeerIdentity(vec![1]),
+            issued_at: 0,
+        },
+        &[1; 32],
+    );
+    sink.store_at("subject", &report, 0).unwrap();
+    let before = std::fs::read(&reports).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_attestation-broker"))
+        .args([
+            "--bind",
+            "127.0.0.1:0",
+            "--steam-app-id",
+            "1",
+            "--play-package",
+            "com.example.game",
+            "--play-age-hash-domain",
+            "example:play-age:v1",
+            "--detritus-project",
+            "example-game",
+            "--detritus-url",
+            "http://127.0.0.1:4317",
+            "--diagnostics-namespace",
+            "example",
+            "--data-dir",
+        ])
+        .arg(dir.path())
+        .env_remove("DETRITUS_TOKEN_FILE")
+        .env_remove("TOKEN_HMAC_KEY_FILE")
+        .env_remove("STEAM_WEB_API_KEY_FILE")
+        .env_remove("PLAY_INTEGRITY_SERVICE_ACCOUNT_FILE")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("SSL_CERT_DIR")
+        .env("DETRITUS_TOKEN", "fixture-bearer")
+        .env("TOKEN_HMAC_KEY", "fixture-hmac-key")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("deletion queue already has a writer"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read(&reports).unwrap(), before);
+    drop(writer);
+    assert_eq!(sink.prune().unwrap(), 1);
+    assert_ne!(std::fs::read(&reports).unwrap(), before);
+}
+
 #[tokio::test]
 async fn repurge_flag_rearms_a_completed_record_before_the_first_tick() {
     use attestation_broker::{DeletionQueue, DeletionRecord};

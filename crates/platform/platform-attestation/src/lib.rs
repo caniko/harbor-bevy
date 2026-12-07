@@ -485,7 +485,7 @@ pub enum NonceRefusal {
 
 /// Rate-limit bucket: an IPv4 address, or the /64 an IPv6 caller can rotate
 /// addresses inside at no cost.
-fn caller_bucket(caller: IpAddr) -> IpAddr {
+pub fn caller_bucket(caller: IpAddr) -> IpAddr {
     match caller {
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => IpAddr::V4(v4),

@@ -31,6 +31,8 @@ pub enum ClientError {
     InvalidEndpoint,
     #[error("telemetry HTTP transport failed")]
     Transport(#[source] reqwest::Error),
+    #[error("telemetry HTTP client setup failed")]
+    ClientBuild(#[from] http_client::BuildError),
     #[error("telemetry endpoint returned HTTP {0}")]
     Status(StatusCode),
     #[error("telemetry response exceeds {MAX_RESPONSE_BYTES} bytes")]

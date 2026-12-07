@@ -15,7 +15,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use clap::Parser;
 use diagnostics_policy::DeleteRequest;
-use platform_attestation::{AgeRangeSource, AttestationPolicy, InstantSource as _, SteamTicket};
+use platform_attestation::{
+    AgeRangeSource, AttestationPolicy, InstantSource as _, SteamTicket, caller_bucket,
+};
 
 #[derive(Parser)]
 struct Args {
@@ -340,6 +342,9 @@ fn play_client(client: &reqwest::Client) -> Option<GooglePlayIntegrity<ReqwestHt
 type SharedBroker = Arc<tokio::sync::Mutex<Broker<Option<ReqwestSteamApi>, ReqwestDetritus>>>;
 type SharedDeletionQueue = Arc<Mutex<DeletionQueue>>;
 
+// Wait on the async side so disconnected clients cannot pile up blocking jobs.
+static DELETION_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn error_body(err: BrokerError) -> (u16, serde_json::Value) {
     (
         err.http_status(),
@@ -373,8 +378,44 @@ const MAX_FORWARD_BODY_BYTES: usize = 16 * MAX_BODY_BYTES;
 /// Bound large bodies independently of the connection limit, including while
 /// their decoded payloads are forwarded. Reject rather than queue at capacity.
 const MAX_FORWARD_REQUESTS: usize = 4;
-static FORWARD_SLOTS: tokio::sync::Semaphore =
-    tokio::sync::Semaphore::const_new(MAX_FORWARD_REQUESTS);
+
+struct ForwardSlots(Mutex<[Option<IpAddr>; MAX_FORWARD_REQUESTS]>);
+
+impl ForwardSlots {
+    fn new() -> Self {
+        Self(Mutex::new([None; MAX_FORWARD_REQUESTS]))
+    }
+
+    fn try_acquire(self: &Arc<Self>, caller: IpAddr) -> Option<ForwardPermit> {
+        let caller = caller_bucket(caller);
+        let mut slots = self.0.lock().ok()?;
+        if slots.contains(&Some(caller)) {
+            return None;
+        }
+        let (index, slot) = slots
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.is_none())?;
+        *slot = Some(caller);
+        Some(ForwardPermit {
+            slots: Arc::clone(self),
+            index,
+        })
+    }
+}
+
+struct ForwardPermit {
+    slots: Arc<ForwardSlots>,
+    index: usize,
+}
+
+impl Drop for ForwardPermit {
+    fn drop(&mut self) {
+        if let Ok(mut slots) = self.slots.0.lock() {
+            slots[self.index] = None;
+        }
+    }
+}
 /// Per-connection deadline: slow readers cannot hold slots forever.
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 /// Concurrent connection bound: excess connections are dropped at accept.
@@ -506,8 +547,24 @@ async fn route(
                 install_pub,
                 requested_at,
             };
-            let broker = broker.lock().await;
-            match broker.submit_deletion(token, &request, &signature, &queue, &now) {
+            let authorized = broker
+                .lock()
+                .await
+                .authorize_deletion(token, &request, &signature, &now);
+            let authorized = match authorized {
+                Ok(authorized) => authorized,
+                Err(err) => return error_body(err),
+            };
+            // The queue mutex serializes the whole write (and rollback). A
+            // disconnected client does not cancel a write already in progress.
+            let writer = DELETION_WRITER.lock().await;
+            let result = tokio::task::spawn_blocking(move || {
+                let _writer = writer;
+                authorized.enqueue(&queue)
+            })
+            .await
+            .unwrap_or(Err(BrokerError::Storage));
+            match result {
                 Ok(deadline) => (200, serde_json::json!({"deadline": deadline})),
                 Err(err) => error_body(err),
             }
@@ -591,10 +648,11 @@ fn json_reply(
 }
 
 async fn serve(
-    req: hyper::Request<hyper::body::Incoming>,
+    req: hyper::Request<impl hyper::body::Body<Data = bytes::Bytes>>,
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
     queue: SharedDeletionQueue,
+    forward_slots: Arc<ForwardSlots>,
     peer: SocketAddr,
     client_ip_header: Option<Arc<str>>,
 ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
@@ -608,9 +666,9 @@ async fn serve(
         .and_then(|value| value.to_str().ok());
     let caller = client_ip(peer.ip(), forwarded);
     let forward_permit = if method == "POST" && path == "/v1/diagnostics/forward" {
-        match FORWARD_SLOTS.try_acquire() {
-            Ok(permit) => Some(permit),
-            Err(_) => return json_reply(503, serde_json::json!({"error": "diagnostics busy"})),
+        match forward_slots.try_acquire(caller) {
+            Some(permit) => Some(permit),
+            None => return json_reply(503, serde_json::json!({"error": "diagnostics busy"})),
         }
     } else {
         None
@@ -621,7 +679,7 @@ async fn serve(
         MAX_BODY_BYTES
     };
     let mut body_bytes = Vec::new();
-    let mut body = req.into_body();
+    let mut body = std::pin::pin!(req.into_body());
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
             return json_reply(400, serde_json::json!({"error": "body unreadable"}));
@@ -639,6 +697,17 @@ async fn serve(
     };
     let (status, value) = route(broker, sink, queue, caller, &method, &path, text).await;
     json_reply(status, value)
+}
+
+fn open_state(data_dir: &std::path::Path) -> Result<(DeletionQueue, FileReportSink), String> {
+    // The deletion queue's writer lock also protects the report store.
+    let queue = DeletionQueue::open(data_dir.join(DELETION_QUEUE_FILENAME))
+        .map_err(|err| format!("deletion queue unreadable: {err}"))?;
+    let mut sink = FileReportSink::open(data_dir.join("reports.json"))
+        .map_err(|err| format!("report store unreadable: {err}"))?;
+    sink.prune()
+        .map_err(|err| format!("report retention cleanup failed: {err}"))?;
+    Ok((queue, sink))
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -751,21 +820,25 @@ async fn main() -> ExitCode {
         }
     };
     let data_dir = std::path::PathBuf::from(&args.data_dir);
-    let sink = Arc::new(tokio::sync::Mutex::new(
-        match FileReportSink::open(data_dir.join("reports.json")) {
-            Ok(sink) => sink,
-            Err(err) => {
-                eprintln!("refusing to serve: report store unreadable: {err}");
-                return ExitCode::from(2);
-            }
-        },
-    ));
-    if let Err(err) = sink.lock().await.prune() {
-        eprintln!("refusing to serve: report retention cleanup failed: {err}");
+    let (mut queue, sink) = match open_state(&data_dir) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("refusing to serve: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let sink = Arc::new(tokio::sync::Mutex::new(sink));
+    if args.repurge_on_start
+        && let Err(err) = queue.repurge(platform_attestation::SystemClock.now_secs())
+    {
+        eprintln!("refusing to serve: could not re-arm deletion queue: {err}");
         return ExitCode::from(2);
     }
+    let queue = Arc::new(Mutex::new(queue));
     let janitor_sink = sink.clone();
+    let janitor_queue = queue.clone();
     tokio::spawn(async move {
+        let _state_writer = janitor_queue;
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
         interval.tick().await;
         loop {
@@ -775,20 +848,6 @@ async fn main() -> ExitCode {
             }
         }
     });
-    let mut queue = match DeletionQueue::open(data_dir.join(DELETION_QUEUE_FILENAME)) {
-        Ok(queue) => queue,
-        Err(err) => {
-            eprintln!("refusing to serve: deletion queue unreadable: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    if args.repurge_on_start
-        && let Err(err) = queue.repurge(platform_attestation::SystemClock.now_secs())
-    {
-        eprintln!("refusing to serve: could not re-arm deletion queue: {err}");
-        return ExitCode::from(2);
-    }
-    let queue = Arc::new(Mutex::new(queue));
     let executor_queue = queue.clone();
     let executor_detritus = broker.lock().await.detritus_client();
     let mut executor = tokio::spawn(async move {
@@ -811,6 +870,7 @@ async fn main() -> ExitCode {
     });
     let client_ip_header: Option<Arc<str>> = args.client_ip_header.as_deref().map(Arc::from);
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let forward_slots = Arc::new(ForwardSlots::new());
     loop {
         let accepted = tokio::select! {
             biased;
@@ -829,11 +889,29 @@ async fn main() -> ExitCode {
         };
         let io = hyper_util::rt::TokioIo::new(stream);
         let service = hyper::service::service_fn({
-            let (broker, sink, queue) = (broker.clone(), sink.clone(), queue.clone());
+            let (broker, sink, queue, forward_slots) = (
+                broker.clone(),
+                sink.clone(),
+                queue.clone(),
+                forward_slots.clone(),
+            );
             let header = client_ip_header.clone();
             move |req| {
-                let (broker, sink, queue) = (broker.clone(), sink.clone(), queue.clone());
-                serve(req, broker, sink, queue, peer, header.clone())
+                let (broker, sink, queue, forward_slots) = (
+                    broker.clone(),
+                    sink.clone(),
+                    queue.clone(),
+                    forward_slots.clone(),
+                );
+                serve(
+                    req,
+                    broker,
+                    sink,
+                    queue,
+                    forward_slots,
+                    peer,
+                    header.clone(),
+                )
             }
         });
         tokio::spawn(async move {
@@ -1089,6 +1167,86 @@ mod tests {
         assert_eq!(routes.post(path, caller, &forward).await.0, 400);
         forward["install_pub"] = deletion["install_pub"].clone();
         assert_eq!(routes.post(path, caller, &forward).await.0, 200);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_forward_blocks_only_its_caller_and_cancellation_releases_the_slot() {
+        use http_body_util::StreamBody;
+        use std::{
+            future::{Future as _, poll_fn},
+            task::Poll,
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/crashes"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let routes = Routes::new(server.uri());
+        let (deletion, _) = deletion_body();
+        let payload = br#"--test
+Content-Disposition: form-data; name="metadata"
+Content-Type: application/json
+
+{"schema_version":1,"source":{"platform":"play","version":"1"}}
+--test
+Content-Disposition: form-data; name="dump"; filename="dump.dmp"
+
+dump
+--test--
+"#;
+        let payload = std::str::from_utf8(payload).unwrap().replace('\n', "\r\n");
+        let request = hyper::Request::builder()
+            .method("POST")
+            .uri("/v1/diagnostics/forward");
+        let slow_req = request
+            .body(StreamBody::new(futures_util::stream::pending::<
+                Result<hyper::body::Frame<bytes::Bytes>, std::convert::Infallible>,
+            >()))
+            .unwrap();
+        let slow_peer = "[2001:db8:1::1]:1000".parse().unwrap();
+        let forward_slots = Arc::new(ForwardSlots::new());
+        let mut slow = Box::pin(serve(
+            slow_req,
+            routes.broker.clone(),
+            routes.sink.clone(),
+            routes.queue.clone(),
+            forward_slots.clone(),
+            slow_peer,
+            None,
+        ));
+        poll_fn(|cx| {
+            assert!(slow.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        let body = json!({
+            "token": deletion["token"], "install_pub": deletion["install_pub"], "kind":"crash",
+            "content_type":"multipart/form-data; boundary=test", "payload_b64": STANDARD.encode(payload),
+        }).to_string();
+        let send = |peer: &str| {
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/diagnostics/forward")
+                .body(Body::new(bytes::Bytes::copy_from_slice(body.as_bytes())))
+                .unwrap();
+            serve(
+                req,
+                routes.broker.clone(),
+                routes.sink.clone(),
+                routes.queue.clone(),
+                forward_slots.clone(),
+                peer.parse().unwrap(),
+                None,
+            )
+        };
+        assert_eq!(send("[2001:db8:1::2]:1001").await.unwrap().status(), 503);
+        assert_eq!(send("[2001:db8:2::1]:1002").await.unwrap().status(), 200);
+        drop(slow);
+        assert_eq!(send("[2001:db8:1::2]:1001").await.unwrap().status(), 200);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

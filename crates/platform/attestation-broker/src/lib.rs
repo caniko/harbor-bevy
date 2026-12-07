@@ -35,7 +35,7 @@ pub mod install;
 pub mod play;
 
 pub use deletion::{
-    DELETION_QUEUE_FILENAME, DELETION_TICK_SECS, DeletionQueue, DeletionRecord,
+    AuthorizedDeletion, DELETION_QUEUE_FILENAME, DELETION_TICK_SECS, DeletionQueue, DeletionRecord,
     MAX_DELETION_RECORDS, run_deletion_tick,
 };
 pub use diagnostic::{DiagnosticEnvelope, DiagnosticKind, PendingDiagnostic};
@@ -1004,18 +1004,35 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         queue: &Mutex<DeletionQueue>,
         clock: &impl InstantSource,
     ) -> Result<u64, BrokerError> {
-        self.require_scope(token, Scope::Delete, clock)?;
+        self.authorize_deletion(token, request, signature, clock)?
+            .enqueue(queue)
+    }
+
+    /// Validate a signed deletion without touching the queue. Persist the
+    /// result after releasing any lock on the broker.
+    pub fn authorize_deletion(
+        &self,
+        token: &str,
+        request: &diagnostics_policy::DeleteRequest,
+        signature: &[u8; 64],
+        clock: &impl InstantSource,
+    ) -> Result<AuthorizedDeletion, BrokerError> {
+        let scoped = self.require_scope(token, Scope::Delete, clock)?;
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, request.install_pub)
             .verify(
                 &request.canonical_bytes(&self.config.diagnostics_namespace),
                 signature,
             )
             .map_err(|_| BrokerError::InvalidSignature)?;
-        queue.lock().map_err(|_| BrokerError::Storage)?.enqueue(
-            install::source_handle(&self.config.diagnostics_namespace, &request.install_pub),
-            request.requested_at,
-            clock.now_secs(),
-        )
+        Ok(AuthorizedDeletion {
+            subject: scoped.sub,
+            handle: install::source_handle(
+                &self.config.diagnostics_namespace,
+                &request.install_pub,
+            ),
+            requested_at: request.requested_at,
+            received_at: clock.now_secs(),
+        })
     }
 
     /// Authorize diagnostics before releasing the broker lock for forwarding.

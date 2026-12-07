@@ -66,11 +66,15 @@ Deletion needs a live `delete` grant and a standard padded base64 Ed25519
 signature (64 bytes) over `<namespace>/diagnostics-delete/v1`,
 the raw public key, and `requested_at` as little-endian `u64` Unix seconds.
 The broker verifies the original timestamp before clamping it to within
-90 days before receipt through receipt. `200` acknowledges durable queueing,
-not purge completion. The executor retries until Detritus returns `200`.
-A retry for a retained install returns the original deadline without restarting
-purge work. Completed tombstones expire 90 days after broker receipt; unfinished
-work does not expire. A full queue returns `503` for new handles.
+90 days before receipt through receipt. There is no separate freshness check:
+anyone with a live delete grant can replay the signed request after its 90-day
+tombstone is pruned. `200` acknowledges durable queueing, not purge completion.
+The executor retries until Detritus returns `200`. A retry for a retained
+install returns the original deadline without restarting purge work or using
+quota. Completed tombstones expire 90 days after broker receipt; unfinished
+work does not expire. Each attested subject can queue up to 16 new handles
+per UTC day while the broker is running (`429` at the limit). A full queue
+returns `503` for new handles.
 
 The broker stores installation-bound deletions in `install-deletions.json`
 under `--data-dir`. When `install-deletions.json` is absent on startup, it
@@ -92,3 +96,5 @@ subject-bound array untouched.
   actual client IP as the last entry on the last header line. Unset, the socket
   peer is used. The address keys nonce and deletion rate limits (30 per minute
   each, nonce additionally limited to 16 unspent; IPv6 per /64; `429` on limit).
+  Forwarding allows one active request per address or IPv6 /64 and four total
+  (`503` when busy).
