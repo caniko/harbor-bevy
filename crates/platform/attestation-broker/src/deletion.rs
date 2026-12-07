@@ -269,6 +269,20 @@ impl DeletionQueue {
 
 const PRIOR_DELETION_QUEUE_FILENAME: &str = "deletions.json";
 
+#[derive(Deserialize)]
+struct LegacySubjectDeletionRecord {
+    #[expect(
+        dead_code,
+        reason = "validated only to identify legacy subject-bound arrays"
+    )]
+    subject: String,
+    #[expect(
+        dead_code,
+        reason = "validated only to identify legacy subject-bound arrays"
+    )]
+    deadline: u64,
+}
+
 fn validate_queue_records(
     records: &BTreeMap<Uuid, DeletionRecord>,
     capacity: usize,
@@ -297,8 +311,13 @@ fn import_prior_installation_queue(
     };
     let value: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))?;
     match value {
-        // Legacy subject-bound arrays belong to an older schema; leave them untouched.
-        serde_json::Value::Array(_) => Ok(None),
+        // Legacy subject-bound arrays belong to an older schema; leave valid
+        // ones untouched and fail closed on malformed arrays.
+        serde_json::Value::Array(_) => {
+            let _: Vec<LegacySubjectDeletionRecord> = serde_json::from_value(value)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            Ok(None)
+        }
         serde_json::Value::Object(_) => {
             let records: BTreeMap<Uuid, DeletionRecord> = serde_json::from_value(value)
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
@@ -808,6 +827,16 @@ mod tests {
         let reopened = DeletionQueue::open(path).unwrap();
         assert!(!reopened.records().contains_key(&completed));
         assert_eq!(reopened.records()[&pending], prior_records[&pending]);
+    }
+
+    #[test]
+    fn installation_queue_rejects_malformed_prior_deletions_array() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("deletions.json"), br#"[{"subject": 42}]"#).unwrap();
+        let err = DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME))
+            .err()
+            .expect("malformed prior deletions array must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
