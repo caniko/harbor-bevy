@@ -73,8 +73,10 @@ purge work. Completed tombstones expire 90 days after broker receipt; unfinished
 work does not expire. A full queue returns `503` for new handles.
 
 The broker stores installation-bound deletions in `install-deletions.json`
-under `--data-dir`. It leaves the legacy subject-bound `deletions.json`
-untouched for operator reconciliation.
+under `--data-dir`. When `install-deletions.json` is absent on startup, it
+imports an existing UUID-keyed installation map from `deletions.json` into
+`install-deletions.json` while leaving `deletions.json` and any legacy
+subject-bound array untouched.
 
 - `--diagnostics-namespace NAME`: match the client's namespace byte-for-byte.
   The source ID is a UUIDv8 derived from the first 16 bytes of

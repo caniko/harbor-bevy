@@ -25,5 +25,5 @@ cargo clippy --locked --workspace --all-targets --features "$stock_features" -- 
 cargo test --locked --workspace --no-default-features
 cargo clippy --locked --workspace --all-targets --no-default-features -- --deny warnings
 
-cargo test --locked --workspace --manifest-path veritasium/Cargo.toml
-cargo clippy --locked --workspace --all-targets --manifest-path veritasium/Cargo.toml -- --deny warnings
+cargo test --locked --workspace --manifest-path veritasium/Cargo.toml --features harbor-bevy-net/webrtc
+cargo clippy --locked --workspace --all-targets --manifest-path veritasium/Cargo.toml --features harbor-bevy-net/webrtc -- --deny warnings

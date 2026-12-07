@@ -94,19 +94,18 @@ impl DeletionQueue {
         };
         let file = match fs::File::open(&path) {
             Ok(file) => file,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(queue),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Some(imported) = import_prior_installation_queue(&path, queue.capacity)? {
+                    queue.records = imported;
+                    queue.save()?;
+                }
+                return Ok(queue);
+            }
             Err(err) => return Err(err),
         };
         let records =
             serde_json::from_reader::<_, BTreeMap<Uuid, DeletionRecord>>(io::BufReader::new(file))?;
-        if records.len() > queue.capacity
-            || records.iter().any(|(key, record)| *key != record.handle)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid deletion queue",
-            ));
-        }
+        validate_queue_records(&records, queue.capacity)?;
         // Finish durability for a persisted queue if the previous process died
         // between rename and directory sync, before retries can acknowledge it.
         sync_existing_dir(parent_dir(&path))?;
@@ -265,6 +264,51 @@ impl DeletionQueue {
             return Err(BrokerError::Storage);
         }
         Ok(())
+    }
+}
+
+const PRIOR_DELETION_QUEUE_FILENAME: &str = "deletions.json";
+
+fn validate_queue_records(
+    records: &BTreeMap<Uuid, DeletionRecord>,
+    capacity: usize,
+) -> io::Result<()> {
+    if records.len() > capacity || records.iter().any(|(key, record)| *key != record.handle) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid deletion queue",
+        ));
+    }
+    Ok(())
+}
+
+fn import_prior_installation_queue(
+    path: &Path,
+    capacity: usize,
+) -> io::Result<Option<BTreeMap<Uuid, DeletionRecord>>> {
+    if path.file_name() != Some(std::ffi::OsStr::new(DELETION_QUEUE_FILENAME)) {
+        return Ok(None);
+    }
+    let prior_path = parent_dir(path).join(PRIOR_DELETION_QUEUE_FILENAME);
+    let file = match fs::File::open(&prior_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let value: serde_json::Value = serde_json::from_reader(io::BufReader::new(file))?;
+    match value {
+        // Legacy subject-bound arrays belong to an older schema; leave them untouched.
+        serde_json::Value::Array(_) => Ok(None),
+        serde_json::Value::Object(_) => {
+            let records: BTreeMap<Uuid, DeletionRecord> = serde_json::from_value(value)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+            validate_queue_records(&records, capacity)?;
+            Ok(Some(records))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid prior deletion queue",
+        )),
     }
 }
 
@@ -709,6 +753,61 @@ mod tests {
                 .contains_key(&handle)
         );
         assert_eq!(fs::read(legacy_path).unwrap(), legacy);
+    }
+
+    #[test]
+    fn installation_queue_imports_uuid_map_from_prior_deletions_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let prior_path = dir.path().join("deletions.json");
+        let pending = Uuid::from_u128(1);
+        let completed = Uuid::from_u128(2);
+        let prior_records = BTreeMap::from([
+            (
+                pending,
+                DeletionRecord {
+                    handle: pending,
+                    requested_at: 100,
+                    received_at: 100,
+                    deadline: deletion_deadline(100, 100),
+                    done_at: None,
+                    attempts: 1,
+                    next_attempt: 160,
+                },
+            ),
+            (
+                completed,
+                DeletionRecord {
+                    handle: completed,
+                    requested_at: 200,
+                    received_at: 200,
+                    deadline: deletion_deadline(200, 200),
+                    done_at: Some(205),
+                    attempts: 0,
+                    next_attempt: 200,
+                },
+            ),
+        ]);
+        let prior_bytes = serde_json::to_vec(&prior_records).unwrap();
+        fs::write(&prior_path, &prior_bytes).unwrap();
+
+        let path = dir.path().join(DELETION_QUEUE_FILENAME);
+        let mut queue = DeletionQueue::open(path.clone()).unwrap();
+        assert_eq!(queue.records(), &prior_records);
+        assert!(
+            path.is_file(),
+            "cutover must persist install-deletions.json"
+        );
+        assert_eq!(fs::read(&prior_path).unwrap(), prior_bytes);
+
+        // Pruning completed records must not re-import deletions.json on reopen.
+        queue.prune(200 + DELETION_RETENTION_SECS).unwrap();
+        assert!(!queue.records().contains_key(&completed));
+        assert!(queue.records().contains_key(&pending));
+        drop(queue);
+
+        let reopened = DeletionQueue::open(path).unwrap();
+        assert!(!reopened.records().contains_key(&completed));
+        assert_eq!(reopened.records()[&pending], prior_records[&pending]);
     }
 
     #[test]
