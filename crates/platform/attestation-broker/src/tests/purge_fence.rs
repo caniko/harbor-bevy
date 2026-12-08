@@ -556,6 +556,11 @@ async fn start_staged_crash_upload(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn timed_out_diagnostics_are_fenced_by_detritusd_across_restart() {
     let Some(binary) = std::env::var_os("DETRITUS_SERVER_BIN") else {
+        assert!(
+            std::env::var_os("CI").is_none()
+                && std::env::var_os("HARBOR_BEVY_REQUIRE_DETRITUS_SERVER").is_none(),
+            "DETRITUS_SERVER_BIN must be set in CI or when HARBOR_BEVY_REQUIRE_DETRITUS_SERVER is set"
+        );
         eprintln!("skipped real detritusd: DETRITUS_SERVER_BIN is unset");
         return;
     };
@@ -605,22 +610,32 @@ async fn timed_out_diagnostics_are_fenced_by_detritusd_across_restart() {
         .await
         .expect("staged crash response")
         .unwrap();
-    let status_line = std::str::from_utf8(&response)
-        .unwrap()
-        .lines()
-        .next()
-        .unwrap_or_default();
+    let response_text = std::str::from_utf8(&response).unwrap();
+    let status_line = response_text.lines().next().unwrap_or_default();
     assert!(
         status_line.starts_with("HTTP/1.1 410"),
         "expected 410 Gone from publication fence, got: {status_line}"
+    );
+    assert!(
+        response_text
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("x-detritus-error: source_purged")),
+        "expected x-detritus-error: source_purged header, got:\n{response_text}"
     );
     uploads[1].assert_fenced(&url).await;
 
     server.stop_gracefully().await;
     assert_eq!(
-        file_count(&data),
+        file_count(&data.join("logs"))
+            + file_count(&data.join("crashes"))
+            + file_count(&data.join("tmp")),
         0,
         "late uploads left files on disk before shutdown"
+    );
+    assert_eq!(
+        data.join("purged-sources").read_dir().unwrap().count(),
+        1,
+        "expected durable purge fence directory before restart"
     );
 
     let (server, url) = Detritusd::start(&binary, &data, &tokens).await;
@@ -629,7 +644,9 @@ async fn timed_out_diagnostics_are_fenced_by_detritusd_across_restart() {
     }
     server.stop_gracefully().await;
     assert_eq!(
-        file_count(&data),
+        file_count(&data.join("logs"))
+            + file_count(&data.join("crashes"))
+            + file_count(&data.join("tmp")),
         0,
         "late uploads wrote to disk after restart"
     );

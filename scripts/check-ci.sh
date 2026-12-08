@@ -4,6 +4,10 @@ cd -- "$(dirname -- "$0")/.."
 
 treefmt --ci
 
+if [ "$(uname -s)" = "Linux" ]; then
+  export HARBOR_BEVY_REQUIRE_DETRITUS_SERVER=1
+fi
+
 # Activate every Stock feature. These two features require the Veritasium
 # Bevy patch, which is selected only by the separate Veritasium workspace.
 stock_features=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c '

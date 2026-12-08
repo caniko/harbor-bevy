@@ -118,6 +118,9 @@
         inherit pkgs;
         inherit (tools) craneLib;
         extraPackages = [pkgs.python3 treefmt.config.build.wrapper];
+        extraEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          DETRITUS_SERVER_BIN = lib.getExe inputs.rs-detritus.packages.${system}.detritus;
+        };
         shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
           for _hb_steam_dir in "''${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/steamworks-sys-*/lib/steam/redistributable_bin/linux64; do
             if [ -f "$_hb_steam_dir/libsteam_api.so" ]; then
