@@ -451,13 +451,36 @@ async fn route(
     path: &str,
     body: &str,
 ) -> (u16, serde_json::Value) {
+    route_with_clock(
+        broker,
+        sink,
+        queue,
+        caller,
+        method,
+        path,
+        body,
+        platform_attestation::SystemClock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_with_clock<C: platform_attestation::InstantSource + Send + Sync + 'static>(
+    broker: SharedBroker,
+    sink: Arc<tokio::sync::Mutex<FileReportSink>>,
+    queue: SharedDeletionQueue,
+    caller: IpAddr,
+    method: &str,
+    path: &str,
+    body: &str,
+    now: C,
+) -> (u16, serde_json::Value) {
     if method == "GET" && path == "/health" {
         return (200, serde_json::json!({"ok": true}));
     }
     if method != "POST" {
         return (404, serde_json::json!({"error": "not found"}));
     }
-    let now = platform_attestation::SystemClock;
     if path == "/v1/deletion"
         && let Err(err) = broker.lock().await.admit_deletion(caller, &now)
     {
@@ -1047,6 +1070,27 @@ mod tests {
             )
             .await
         }
+
+        async fn post_at(&self, path: &str, caller: &str, body: &Value, now: u64) -> (u16, Value) {
+            #[derive(Clone, Copy)]
+            struct FixedClock(u64);
+            impl platform_attestation::InstantSource for FixedClock {
+                fn now_secs(&self) -> u64 {
+                    self.0
+                }
+            }
+            route_with_clock(
+                self.broker.clone(),
+                self.sink.clone(),
+                self.queue.clone(),
+                ip(caller),
+                "POST",
+                path,
+                &body.to_string(),
+                FixedClock(now),
+            )
+            .await
+        }
     }
 
     #[tokio::test]
@@ -1085,13 +1129,14 @@ mod tests {
 
     #[tokio::test]
     async fn play_deletion_quota_is_per_caller_prefix_not_package() {
+        const FIXED_NOW: u64 = 1_700_000_000;
         let routes = Routes::new("http://127.0.0.1:9".into());
         let path = "/v1/deletion";
         for seed in 1..=17 {
             let (body, _) = signed_deletion_body(seed);
             assert_eq!(
                 routes
-                    .post(path, &format!("198.51.100.{seed}"), &body)
+                    .post_at(path, &format!("198.51.100.{seed}"), &body, FIXED_NOW)
                     .await
                     .0,
                 200
@@ -1100,13 +1145,20 @@ mod tests {
 
         // Distinct IPv6 addresses within the same /64 share one daily quota.
         let (first, _) = signed_deletion_body(18);
-        let accepted = routes.post(path, "2001:db8:3:cafe::1", &first).await;
+        let accepted = routes
+            .post_at(path, "2001:db8:3:cafe::1", &first, FIXED_NOW)
+            .await;
         assert_eq!(accepted.0, 200);
         for offset in 2..=16 {
             let (body, _) = signed_deletion_body(17 + offset);
             assert_eq!(
                 routes
-                    .post(path, &format!("2001:db8:3:cafe::{offset}"), &body)
+                    .post_at(
+                        path,
+                        &format!("2001:db8:3:cafe::{offset}"),
+                        &body,
+                        FIXED_NOW
+                    )
                     .await
                     .0,
                 200
@@ -1114,15 +1166,23 @@ mod tests {
         }
         let (overflow, _) = signed_deletion_body(34);
         assert_eq!(
-            routes.post(path, "2001:db8:3:cafe::17", &overflow).await.0,
+            routes
+                .post_at(path, "2001:db8:3:cafe::17", &overflow, FIXED_NOW)
+                .await
+                .0,
             429
         );
         assert_eq!(
-            routes.post(path, "2001:db8:3:cafe::17", &first).await,
+            routes
+                .post_at(path, "2001:db8:3:cafe::17", &first, FIXED_NOW)
+                .await,
             accepted
         );
         assert_eq!(
-            routes.post(path, "2001:db8:3:caff::1", &overflow).await.0,
+            routes
+                .post_at(path, "2001:db8:3:caff::1", &overflow, FIXED_NOW)
+                .await
+                .0,
             200
         );
     }

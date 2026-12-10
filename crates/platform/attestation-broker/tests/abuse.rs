@@ -720,10 +720,10 @@ fn detritus_project_must_be_a_lowercase_storage_component() {
         ".",
         "..",
         "a/b",
-        "a b",
-        "a:1",
+        "a\\b",
+        "a\0b",
         "café",
-        &"a".repeat(65),
+        &"a".repeat(256),
     ] {
         let mut config = config();
         config.detritus_project = project.into();
@@ -736,15 +736,22 @@ fn detritus_project_must_be_a_lowercase_storage_component() {
         .expect_err(project);
         assert_eq!(error, BrokerError::Misconfigured("Detritus project"));
     }
-    let mut config = config();
-    config.detritus_project = format!("demo-1_{}.", "a".repeat(56)).into();
-    Broker::new(
-        config,
-        &secrets(),
-        steam_api(steam_ok()),
-        FakeDetritus::default(),
-    )
-    .unwrap();
+    for valid in [
+        "a".repeat(65),
+        "a".repeat(255),
+        "a:1".into(),
+        "demo-1_a.".into(),
+    ] {
+        let mut config = config();
+        config.detritus_project = valid.into();
+        Broker::new(
+            config,
+            &secrets(),
+            steam_api(steam_ok()),
+            FakeDetritus::default(),
+        )
+        .unwrap();
+    }
 }
 
 #[test]

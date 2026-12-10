@@ -700,15 +700,15 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
             return Err(BrokerError::Misconfigured("diagnostics namespace"));
         }
         let project = config.detritus_project.as_ref();
-        if project.is_empty()
-            || project.len() > 64
-            || matches!(project, "." | "..")
-            || !project.bytes().all(|byte| {
-                byte.is_ascii_lowercase()
-                    || byte.is_ascii_digit()
-                    || matches!(byte, b'-' | b'_' | b'.')
-            })
-        {
+        let invalid_project = project.len() > 255
+            || !project.is_ascii()
+            || project.bytes().any(|byte| byte.is_ascii_uppercase())
+            || project.contains(['/', '\\', '\0'])
+            || !matches!(
+                std::path::Path::new(project).components().next(),
+                Some(std::path::Component::Normal(_))
+            );
+        if invalid_project {
             return Err(BrokerError::Misconfigured("Detritus project"));
         }
         Ok(Self {

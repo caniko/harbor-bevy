@@ -5,7 +5,7 @@ use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::{BrokerError, DeletionQueue, DetritusClient};
@@ -38,22 +38,29 @@ pub struct PendingDiagnostic<'a, D> {
 }
 
 impl<D: DetritusClient> PendingDiagnostic<'_, D> {
+    /// Forwards an authorized diagnostic payload to Detritus while tracking the
+    /// in-flight upload against the deletion queue.
+    ///
+    /// Must be called inside a Tokio runtime (queue locks run on the blocking
+    /// pool); returns [`BrokerError::Storage`] when no runtime is active.
     pub async fn forward_diagnostic(
         self,
         queue: &Arc<Mutex<DeletionQueue>>,
         payload: Vec<u8>,
         clock: &impl InstantSource,
     ) -> Result<(), BrokerError> {
+        let runtime = Handle::try_current().map_err(|_| BrokerError::Storage)?;
         let handle = self.handle;
         let check_queue = Arc::clone(queue);
-        spawn_blocking(move || {
-            check_queue
-                .lock()
-                .map_err(|_| BrokerError::Storage)?
-                .check_forward(handle)
-        })
-        .await
-        .map_err(|_| BrokerError::Storage)??;
+        runtime
+            .spawn_blocking(move || {
+                check_queue
+                    .lock()
+                    .map_err(|_| BrokerError::Storage)?
+                    .check_forward(handle)
+            })
+            .await
+            .map_err(|_| BrokerError::Storage)??;
         let envelope = match self.kind {
             DiagnosticKind::Logs | DiagnosticKind::OtlpLogs => {
                 DiagnosticEnvelope::OtlpLogs(rewrite_logs(
@@ -70,19 +77,21 @@ impl<D: DetritusClient> PendingDiagnostic<'_, D> {
         };
 
         let queue = Arc::clone(queue);
-        let mut in_flight = spawn_blocking(move || {
-            queue
-                .lock()
-                .map_err(|_| BrokerError::Storage)?
-                .start_forward(handle)?;
-            Ok::<_, BrokerError>(InFlightForward {
-                queue: Some(queue),
-                handle,
-                runtime: Handle::current(),
+        let in_flight_runtime = runtime.clone();
+        let mut in_flight = runtime
+            .spawn_blocking(move || {
+                queue
+                    .lock()
+                    .map_err(|_| BrokerError::Storage)?
+                    .start_forward(handle)?;
+                Ok::<_, BrokerError>(InFlightForward {
+                    queue: Some(queue),
+                    handle,
+                    runtime: in_flight_runtime,
+                })
             })
-        })
-        .await
-        .map_err(|_| BrokerError::Storage)??;
+            .await
+            .map_err(|_| BrokerError::Storage)??;
         let forwarded = self.detritus.forward(envelope);
         // An upstream error can also follow a partial write; re-arm either way.
         in_flight
@@ -114,10 +123,27 @@ impl InFlightForward {
 
 impl Drop for InFlightForward {
     fn drop(&mut self) {
-        if self.queue.is_some() {
-            // Cancellation while awaiting start can drop its result after the
-            // blocking worker already registered the forward.
-            drop(self.finish(SystemClock.now_secs()));
+        if let Some(queue) = self.queue.take() {
+            // Cancellation while awaiting start or shutdown can drop the guard
+            // after the blocking worker registered the forward. Run cleanup on
+            // a standalone OS thread so Tokio runtime shutdown cannot discard
+            // it and leak the active forward count (falling back inline only if
+            // thread creation fails).
+            let handle = self.handle;
+            let now = SystemClock.now_secs();
+            let thread_queue = Arc::clone(&queue);
+            if std::thread::Builder::new()
+                .name("broker-forward-cleanup".into())
+                .spawn(move || {
+                    if let Ok(mut guard) = thread_queue.lock() {
+                        let _ = guard.finish_forward(handle, now);
+                    }
+                })
+                .is_err()
+                && let Ok(mut guard) = queue.lock()
+            {
+                let _ = guard.finish_forward(handle, now);
+            }
         }
     }
 }
@@ -567,5 +593,36 @@ mod tests {
                 serde_json::from_str(&record.body.as_ref().unwrap().value).unwrap();
             assert_eq!(&decoded, event);
         }
+    }
+
+    #[test]
+    fn forward_diagnostic_without_tokio_runtime_returns_storage_error() {
+        struct NoopDetritus;
+        impl DetritusClient for NoopDetritus {
+            fn purge(&self, _handle: Uuid) -> Result<(), BrokerError> {
+                Ok(())
+            }
+            fn forward(&self, _envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
+                Ok(())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let queue = Arc::new(Mutex::new(
+            DeletionQueue::open(dir.path().join("install-deletions.json")).unwrap(),
+        ));
+        let pending = PendingDiagnostic {
+            detritus: Arc::new(NoopDetritus),
+            handle: Uuid::from_u128(1),
+            platform: "play",
+            project: Arc::from(PROJECT),
+            kind: DiagnosticKind::Logs,
+        };
+        let mut future =
+            std::pin::pin!(pending.forward_diagnostic(&queue, Vec::new(), &SystemClock));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(Err(err)) = future.as_mut().poll(&mut cx) else {
+            panic!("expected immediate Storage error outside Tokio runtime");
+        };
+        assert_eq!(err, BrokerError::Storage);
     }
 }
