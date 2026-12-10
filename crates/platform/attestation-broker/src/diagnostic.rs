@@ -265,6 +265,73 @@ fn bounded_log_events<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<
     deserializer.deserialize_seq(Events)
 }
 
+const MAX_OTLP_REPEATED_ENTRIES: usize = MAX_LOG_EVENTS;
+
+fn take_delimited<'a>(buf: &mut &'a [u8]) -> Result<&'a [u8], BrokerError> {
+    let len = prost::encoding::decode_varint(buf)
+        .map_err(|_| BrokerError::Malformed("invalid OTLP log payload".into()))?;
+    let len = usize::try_from(len)
+        .map_err(|_| BrokerError::Malformed("invalid OTLP log payload".into()))?;
+    if buf.len() < len {
+        return Err(BrokerError::Malformed("invalid OTLP log payload".into()));
+    }
+    let (head, tail) = buf.split_at(len);
+    *buf = tail;
+    Ok(head)
+}
+
+fn validate_otlp_wire(mut buf: &[u8]) -> Result<(), BrokerError> {
+    let mut remaining = MAX_OTLP_REPEATED_ENTRIES;
+    let mut consume = || -> Result<(), BrokerError> {
+        if remaining == 0 {
+            return Err(BrokerError::Malformed("too many OTLP log entries".into()));
+        }
+        remaining -= 1;
+        Ok(())
+    };
+    let ctx = prost::encoding::DecodeContext::default();
+    let invalid = |_| BrokerError::Malformed("invalid OTLP log payload".into());
+    while !buf.is_empty() {
+        let (tag, wire) = prost::encoding::decode_key(&mut buf).map_err(invalid)?;
+        if tag == 1 && wire == prost::encoding::WireType::LengthDelimited {
+            consume()?;
+            let mut rl = take_delimited(&mut buf)?;
+            while !rl.is_empty() {
+                let (rl_tag, rl_wire) = prost::encoding::decode_key(&mut rl).map_err(invalid)?;
+                match (rl_tag, rl_wire) {
+                    (1, prost::encoding::WireType::LengthDelimited) => {
+                        let mut res = take_delimited(&mut rl)?;
+                        while !res.is_empty() {
+                            let (r_tag, r_wire) =
+                                prost::encoding::decode_key(&mut res).map_err(invalid)?;
+                            if matches!(r_tag, 1 | 3)
+                                && r_wire == prost::encoding::WireType::LengthDelimited
+                            {
+                                consume()?;
+                                let _ = take_delimited(&mut res)?;
+                            } else {
+                                prost::encoding::skip_field(r_wire, r_tag, &mut res, ctx.clone())
+                                    .map_err(invalid)?;
+                            }
+                        }
+                    }
+                    (2, prost::encoding::WireType::LengthDelimited) => {
+                        consume()?;
+                        let _ = take_delimited(&mut rl)?;
+                    }
+                    _ => {
+                        prost::encoding::skip_field(rl_wire, rl_tag, &mut rl, ctx.clone())
+                            .map_err(invalid)?;
+                    }
+                }
+            }
+        } else {
+            prost::encoding::skip_field(wire, tag, &mut buf, ctx.clone()).map_err(invalid)?;
+        }
+    }
+    Ok(())
+}
+
 fn rewrite_logs(
     kind: DiagnosticKind<'_>,
     payload: &[u8],
@@ -277,6 +344,7 @@ fn rewrite_logs(
     }
     let oversized_export = || BrokerError::Malformed("rewritten log export exceeds 4 MiB".into());
     let mut export = if matches!(kind, DiagnosticKind::OtlpLogs) {
+        validate_otlp_wire(payload)?;
         ExportLogsServiceRequest::decode(payload)
             .map_err(|_| BrokerError::Malformed("invalid OTLP log payload".into()))?
     } else {
@@ -838,5 +906,63 @@ mod tests {
             panic!("expected immediate Storage error outside Tokio runtime");
         };
         assert_eq!(err, BrokerError::Storage);
+    }
+
+    #[test]
+    fn otlp_logs_bound_repeated_entries_before_decode() {
+        let handle = Uuid::from_u128(42);
+        // Each `0x0a 0x00` is an empty ResourceLogs entry (2 bytes on the wire).
+        let at_limit = [0x0au8, 0x00].repeat(MAX_OTLP_REPEATED_ENTRIES);
+        assert!(rewrite_logs(DiagnosticKind::OtlpLogs, &at_limit, handle, "play", PROJECT).is_ok());
+
+        let over_limit = [0x0au8, 0x00].repeat(MAX_OTLP_REPEATED_ENTRIES + 1);
+        let err = rewrite_logs(
+            DiagnosticKind::OtlpLogs,
+            &over_limit,
+            handle,
+            "play",
+            PROJECT,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            BrokerError::Malformed("too many OTLP log entries".into())
+        );
+
+        // One ResourceLogs containing MAX_OTLP_REPEATED_ENTRIES empty scope_logs
+        // exceeds the total entry budget (1 resource_logs + N scope_logs = N + 1).
+        let mut many_scopes = Vec::new();
+        let scopes_body = [0x12u8, 0x00].repeat(MAX_OTLP_REPEATED_ENTRIES);
+        prost::encoding::bytes::encode(1, &scopes_body, &mut many_scopes);
+        assert_eq!(
+            rewrite_logs(
+                DiagnosticKind::OtlpLogs,
+                &many_scopes,
+                handle,
+                "play",
+                PROJECT
+            )
+            .unwrap_err(),
+            BrokerError::Malformed("too many OTLP log entries".into())
+        );
+
+        // One ResourceLogs with a Resource containing MAX_OTLP_REPEATED_ENTRIES
+        // empty attributes also exceeds the budget before decode.
+        let attrs_body = [0x0au8, 0x00].repeat(MAX_OTLP_REPEATED_ENTRIES);
+        let mut rl_body = Vec::new();
+        prost::encoding::bytes::encode(1, &attrs_body, &mut rl_body);
+        let mut many_attrs = Vec::new();
+        prost::encoding::bytes::encode(1, &rl_body, &mut many_attrs);
+        assert_eq!(
+            rewrite_logs(
+                DiagnosticKind::OtlpLogs,
+                &many_attrs,
+                handle,
+                "play",
+                PROJECT
+            )
+            .unwrap_err(),
+            BrokerError::Malformed("too many OTLP log entries".into())
+        );
     }
 }
