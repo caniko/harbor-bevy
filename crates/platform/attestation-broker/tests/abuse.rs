@@ -739,7 +739,7 @@ fn detritus_project_must_be_a_lowercase_storage_component() {
     for valid in [
         "a".repeat(65),
         "a".repeat(255),
-        "a:1".into(),
+        "app:1".into(),
         "demo-1_a.".into(),
     ] {
         let mut config = config();

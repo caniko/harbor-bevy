@@ -1081,6 +1081,7 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
             platform: platform_name(scoped.platform),
             project: Arc::clone(&self.config.detritus_project),
             kind,
+            guard: None,
         })
     }
 }

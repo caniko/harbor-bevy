@@ -221,6 +221,13 @@ impl ReqwestDetritus {
             .map_err(|_| BrokerError::Upstream("detritus crash forward failed".into()))?;
         if response.status().is_success() {
             Ok(())
+        } else if response.status() == reqwest::StatusCode::GONE
+            && response
+                .headers()
+                .get("x-detritus-error")
+                .is_some_and(|marker| marker == "source_purged")
+        {
+            Err(BrokerError::Gone)
         } else {
             Err(BrokerError::Upstream(
                 "detritus crash forward refused".into(),
@@ -257,9 +264,25 @@ impl ReqwestDetritus {
         {
             return Err(failed());
         }
+        let classify = |headers: &http::HeaderMap| {
+            let status = headers.get("grpc-status")?.as_bytes();
+            Some(match status {
+                b"0" => Ok(()),
+                b"9" if headers.get("grpc-message").is_some_and(|message| {
+                    matches!(
+                        message.as_bytes(),
+                        b"source has been purged" | b"source%20has%20been%20purged"
+                    )
+                }) =>
+                {
+                    Err(BrokerError::Gone)
+                }
+                _ => Err(failed()),
+            })
+        };
         let response: http::Response<reqwest::Body> = response.into();
         let (headers, mut body) = response.into_parts();
-        let mut grpc_status = headers.headers.get("grpc-status").cloned();
+        let mut result = classify(&headers.headers);
         let mut bytes = 0;
         while let Some(frame) = body.frame().await {
             let frame = frame.map_err(|_| failed())?;
@@ -270,14 +293,10 @@ impl ReqwestDetritus {
                 }
             }
             if let Some(trailers) = frame.trailers_ref() {
-                grpc_status = trailers.get("grpc-status").cloned();
+                result = classify(trailers);
             }
         }
-        if grpc_status.is_some_and(|status| status == "0") {
-            Ok(())
-        } else {
-            Err(failed())
-        }
+        result.unwrap_or_else(|| Err(failed()))
     }
 }
 
@@ -442,6 +461,7 @@ fn client_ip(peer: IpAddr, forwarded: Option<&str>) -> IpAddr {
         .unwrap_or(peer)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn route(
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
@@ -450,6 +470,7 @@ async fn route(
     method: &str,
     path: &str,
     body: &str,
+    forward_permit: Option<&Arc<ForwardPermit>>,
 ) -> (u16, serde_json::Value) {
     route_with_clock(
         broker,
@@ -459,6 +480,7 @@ async fn route(
         method,
         path,
         body,
+        forward_permit,
         platform_attestation::SystemClock,
     )
     .await
@@ -473,6 +495,7 @@ async fn route_with_clock<C: platform_attestation::InstantSource + Send + Sync +
     method: &str,
     path: &str,
     body: &str,
+    forward_permit: Option<&Arc<ForwardPermit>>,
     now: C,
 ) -> (u16, serde_json::Value) {
     if method == "GET" && path == "/health" {
@@ -623,6 +646,11 @@ async fn route_with_clock<C: platform_attestation::InstantSource + Send + Sync +
                 Ok(pending) => pending,
                 Err(err) => return error_body(err),
             };
+            let pending = if let Some(permit) = forward_permit {
+                pending.with_guard(permit.clone())
+            } else {
+                pending
+            };
             let payload = match STANDARD
                 .decode(payload_b64)
                 .or_else(|_| URL_SAFE_NO_PAD.decode(payload_b64))
@@ -690,7 +718,7 @@ async fn serve(
     let caller = client_ip(peer.ip(), forwarded);
     let forward_permit = if method == "POST" && path == "/v1/diagnostics/forward" {
         match forward_slots.try_acquire(caller) {
-            Some(permit) => Some(permit),
+            Some(permit) => Some(Arc::new(permit)),
             None => return json_reply(503, serde_json::json!({"error": "diagnostics busy"})),
         }
     } else {
@@ -718,7 +746,17 @@ async fn serve(
     let Ok(text) = std::str::from_utf8(&body_bytes) else {
         return json_reply(400, serde_json::json!({"error": "body is not UTF-8"}));
     };
-    let (status, value) = route(broker, sink, queue, caller, &method, &path, text).await;
+    let (status, value) = route(
+        broker,
+        sink,
+        queue,
+        caller,
+        &method,
+        &path,
+        text,
+        forward_permit.as_ref(),
+    )
+    .await;
     json_reply(status, value)
 }
 
@@ -1067,6 +1105,7 @@ mod tests {
                 "POST",
                 path,
                 &body.to_string(),
+                None,
             )
             .await
         }
@@ -1087,6 +1126,7 @@ mod tests {
                 "POST",
                 path,
                 &body.to_string(),
+                None,
                 FixedClock(now),
             )
             .await
@@ -1277,6 +1317,98 @@ mod tests {
         assert_eq!(routes.post(path, caller, &forward).await.0, 200);
     }
 
+    #[tokio::test]
+    async fn crash_forward_only_maps_a_marked_gone_to_gone() {
+        let server = MockServer::start().await;
+        let routes = Routes::new(server.uri());
+        let detritus = routes.broker.lock().await.detritus_client();
+        for (priority, response, expected) in [
+            (
+                1,
+                ResponseTemplate::new(410).insert_header("x-detritus-error", "source_purged"),
+                BrokerError::Gone,
+            ),
+            (
+                2,
+                ResponseTemplate::new(410),
+                BrokerError::Upstream("detritus crash forward refused".into()),
+            ),
+        ] {
+            Mock::given(method("POST"))
+                .and(path("/v1/crashes"))
+                .respond_with(response)
+                .with_priority(priority)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+            assert_eq!(
+                detritus
+                    .forward_crash("multipart/form-data; boundary=test".into(), Vec::new())
+                    .await,
+                Err(expected)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_forward_holds_its_slot_until_the_queue_job_exits() {
+        use futures_util::FutureExt as _;
+        use std::{
+            future::Future as _,
+            task::{Context, Waker},
+            time::Duration,
+        };
+
+        let routes = Routes::new("http://127.0.0.1:9".into());
+        let (deletion, _) = deletion_body();
+        let body = json!({
+            "token": deletion["token"], "install_pub": deletion["install_pub"],
+            "payload_b64": STANDARD.encode(br#"{"events":[]}"#),
+        });
+        let forward_slots = Arc::new(ForwardSlots::new());
+        let peer: SocketAddr = "198.51.100.7:1000".parse().unwrap();
+        let send = |body: String| {
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/diagnostics/forward")
+                .body(Body::new(body.into()))
+                .unwrap();
+            serve(
+                req,
+                routes.broker.clone(),
+                routes.sink.clone(),
+                routes.queue.clone(),
+                forward_slots.clone(),
+                peer,
+                None,
+            )
+        };
+        {
+            let _queue = routes.queue.lock().unwrap();
+            let mut request = Box::pin(send(body.to_string()));
+            let mut cx = Context::from_waker(Waker::noop());
+            // All earlier steps are ready; this poll submits the queue check.
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            drop(request);
+            let retry = send("{}".into()).now_or_never().unwrap().unwrap();
+            assert_eq!(retry.status(), 503);
+        }
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let retry = send("{}".into()).await.unwrap();
+                if retry.status() != 503 {
+                    assert_eq!(retry.status(), 400);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("slot released after the queue lock was released");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_forward_blocks_only_its_caller_and_cancellation_releases_the_slot() {
         use http_body_util::StreamBody;
@@ -1396,20 +1528,34 @@ dump
                                 .any(|w| w == PROJECT.as_bytes())
                         );
                         let mut trailers = http::HeaderMap::new();
-                        trailers.insert(
-                            "grpc-status",
-                            if n == 0 { "0" } else { "7" }.parse().unwrap(),
-                        );
-                        let response = StreamBody::new(futures_util::stream::iter([
-                            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
-                                bytes::Bytes::from_static(&[0; 5]),
-                            )),
-                            Ok(hyper::body::Frame::trailers(trailers)),
-                        ]));
+                        let (status, message) = match n {
+                            0 => ("0", None),
+                            1 => ("7", None),
+                            2 => ("9", Some("source has been purged")),
+                            3 => ("9", Some("unrelated failed precondition")),
+                            _ => ("9", Some("source%20has%20been%20purged")),
+                        };
+                        trailers.insert("grpc-status", status.parse().unwrap());
+                        if let Some(message) = message {
+                            trailers.insert("grpc-message", message.parse().unwrap());
+                        }
+                        let mut response = hyper::Response::builder();
+                        let frames = if n == 4 {
+                            // gRPC trailers-only responses carry status in the initial headers.
+                            *response.headers_mut().unwrap() = trailers;
+                            Vec::new()
+                        } else {
+                            vec![
+                                Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(
+                                    bytes::Bytes::from_static(&[0; 5]),
+                                )),
+                                Ok(hyper::body::Frame::trailers(trailers)),
+                            ]
+                        };
                         Ok::<_, std::convert::Infallible>(
-                            hyper::Response::builder()
+                            response
                                 .header("content-type", "application/grpc")
-                                .body(response)
+                                .body(StreamBody::new(futures_util::stream::iter(frames)))
                                 .unwrap(),
                         )
                     }
@@ -1424,7 +1570,7 @@ dump
             "token": deletion["token"], "install_pub": deletion["install_pub"],
             "payload_b64": URL_SAFE_NO_PAD.encode(br#"{"events":[{"event_type":"launch"}]}"#)
         });
-        for status in [200, 502] {
+        for status in [200, 502, 410, 502, 410] {
             let actual = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
                 routes.post("/v1/diagnostics/forward", "198.51.100.7", &forward),
@@ -1506,7 +1652,19 @@ dump
         ));
         let call = |path: &'static str, body: String| {
             let (broker, sink, queue) = (broker.clone(), sink.clone(), queue.clone());
-            async move { route(broker, sink, queue, ip("198.51.100.7"), "POST", path, &body).await }
+            async move {
+                route(
+                    broker,
+                    sink,
+                    queue,
+                    ip("198.51.100.7"),
+                    "POST",
+                    path,
+                    &body,
+                    None,
+                )
+                .await
+            }
         };
 
         let (status, issued) = call("/v1/attest/play/nonce", "{}".to_string()).await;

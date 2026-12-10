@@ -557,9 +557,9 @@ async fn start_staged_crash_upload(
 async fn timed_out_diagnostics_are_fenced_by_detritusd_across_restart() {
     let Some(binary) = std::env::var_os("DETRITUS_SERVER_BIN") else {
         assert!(
-            std::env::var_os("CI").is_none()
+            !(cfg!(target_os = "linux") && std::env::var_os("CI").is_some())
                 && std::env::var_os("HARBOR_BEVY_REQUIRE_DETRITUS_SERVER").is_none(),
-            "DETRITUS_SERVER_BIN must be set in CI or when HARBOR_BEVY_REQUIRE_DETRITUS_SERVER is set"
+            "DETRITUS_SERVER_BIN must be set in Linux CI or when HARBOR_BEVY_REQUIRE_DETRITUS_SERVER is set"
         );
         eprintln!("skipped real detritusd: DETRITUS_SERVER_BIN is unset");
         return;

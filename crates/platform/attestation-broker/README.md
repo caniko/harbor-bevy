@@ -72,8 +72,9 @@ tombstone is pruned. `200` acknowledges durable queueing, not purge completion.
 The executor retries until Detritus returns `200`. A retry for a retained
 install returns the original deadline without restarting purge work or using
 quota. Completed tombstones expire 90 days after broker receipt; unfinished
-work does not expire. Each attested subject can queue up to 16 new handles
-per UTC day while the broker is running (`429` at the limit). A full queue
+work does not expire. While the broker is running, it accepts up to 16 new
+deletion handles per UTC day per Steam account or per Play caller prefix
+(IPv4 `/32`, IPv6 `/64`). Requests over the limit return `429`; a full queue
 returns `503` for new handles.
 
 The broker stores installation-bound deletions in `install-deletions.json`

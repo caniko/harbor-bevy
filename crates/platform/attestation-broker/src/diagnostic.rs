@@ -1,14 +1,19 @@
 use bytes::Bytes;
-use platform_attestation::{InstantSource, SystemClock};
+use platform_attestation::InstantSource;
 use prost::Message;
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde_json::Value;
+use std::any::Any;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::{BrokerError, DeletionQueue, DetritusClient};
+
+// Match Detritus's gRPC message limit, independently of the HTTP body cap.
+const MAX_LOG_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LOG_EVENTS: usize = 4096;
 
 #[derive(Clone, Copy)]
 pub enum DiagnosticKind<'a> {
@@ -35,9 +40,16 @@ pub struct PendingDiagnostic<'a, D> {
     pub(crate) platform: &'static str,
     pub(crate) project: Arc<str>,
     pub(crate) kind: DiagnosticKind<'a>,
+    pub(crate) guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl<D: DetritusClient> PendingDiagnostic<'_, D> {
+    /// Keep a caller-owned permit alive through detached queue work and cleanup.
+    pub fn with_guard(mut self, guard: Arc<dyn Any + Send + Sync>) -> Self {
+        self.guard = Some(guard);
+        self
+    }
+
     /// Forwards an authorized diagnostic payload to Detritus while tracking the
     /// in-flight upload against the deletion queue.
     ///
@@ -52,8 +64,10 @@ impl<D: DetritusClient> PendingDiagnostic<'_, D> {
         let runtime = Handle::try_current().map_err(|_| BrokerError::Storage)?;
         let handle = self.handle;
         let check_queue = Arc::clone(queue);
+        let check_guard = self.guard.clone();
         runtime
             .spawn_blocking(move || {
+                let _guard = check_guard;
                 check_queue
                     .lock()
                     .map_err(|_| BrokerError::Storage)?
@@ -78,7 +92,8 @@ impl<D: DetritusClient> PendingDiagnostic<'_, D> {
 
         let queue = Arc::clone(queue);
         let in_flight_runtime = runtime.clone();
-        let mut in_flight = runtime
+        let guard = self.guard;
+        let in_flight = runtime
             .spawn_blocking(move || {
                 queue
                     .lock()
@@ -88,6 +103,7 @@ impl<D: DetritusClient> PendingDiagnostic<'_, D> {
                     queue: Some(queue),
                     handle,
                     runtime: in_flight_runtime,
+                    guard,
                 })
             })
             .await
@@ -106,17 +122,19 @@ struct InFlightForward {
     queue: Option<Arc<Mutex<DeletionQueue>>>,
     handle: Uuid,
     runtime: Handle,
+    guard: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl InFlightForward {
-    fn finish(&mut self, now: u64) -> JoinHandle<Result<(), BrokerError>> {
-        let queue = self.queue.take().expect("forward completes once");
-        let handle = self.handle;
-        self.runtime.spawn_blocking(move || {
-            queue
-                .lock()
-                .map_err(|_| BrokerError::Storage)?
-                .finish_forward(handle, now)
+    fn finish(self, now: u64) -> JoinHandle<Result<(), BrokerError>> {
+        let runtime = self.runtime.clone();
+        runtime.spawn_blocking(move || {
+            // If shutdown discards the queued closure, the captured forward
+            // is still armed and its Drop handles cleanup.
+            let mut in_flight = self;
+            let queue = in_flight.queue.take().expect("forward completes once");
+            let mut queue = queue.lock().map_err(|_| BrokerError::Storage)?;
+            queue.finish_forward(in_flight.handle, now)
         })
     }
 }
@@ -130,19 +148,21 @@ impl Drop for InFlightForward {
             // it and leak the active forward count (falling back inline only if
             // thread creation fails).
             let handle = self.handle;
-            let now = SystemClock.now_secs();
+            let permit = self.guard.take();
             let thread_queue = Arc::clone(&queue);
+            let thread_permit = permit.clone();
             if std::thread::Builder::new()
                 .name("broker-forward-cleanup".into())
                 .spawn(move || {
+                    let _permit = thread_permit;
                     if let Ok(mut guard) = thread_queue.lock() {
-                        let _ = guard.finish_forward(handle, now);
+                        let _ = guard.finish_forward(handle, 0);
                     }
                 })
                 .is_err()
                 && let Ok(mut guard) = queue.lock()
             {
-                let _ = guard.finish_forward(handle, now);
+                let _ = guard.finish_forward(handle, 0);
             }
         }
     }
@@ -214,6 +234,37 @@ struct LogRecord {
     event_name: String,
 }
 
+fn bounded_log_events<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Value>, D::Error> {
+    struct Events;
+
+    impl<'de> Visitor<'de> for Events {
+        type Value = Vec<Value>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                formatter,
+                "an array of at most {MAX_LOG_EVENTS} telemetry events"
+            )
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut events = Vec::new();
+            while events.len() < MAX_LOG_EVENTS {
+                let Some(event) = seq.next_element()? else {
+                    return Ok(events);
+                };
+                events.push(event);
+            }
+            if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                return Err(de::Error::custom("too many telemetry events"));
+            }
+            Ok(events)
+        }
+    }
+
+    deserializer.deserialize_seq(Events)
+}
+
 fn rewrite_logs(
     kind: DiagnosticKind<'_>,
     payload: &[u8],
@@ -221,12 +272,17 @@ fn rewrite_logs(
     platform: &str,
     project: &str,
 ) -> Result<Vec<u8>, BrokerError> {
+    if payload.len() > MAX_LOG_PAYLOAD_BYTES {
+        return Err(BrokerError::Malformed("log payload exceeds 4 MiB".into()));
+    }
+    let oversized_export = || BrokerError::Malformed("rewritten log export exceeds 4 MiB".into());
     let mut export = if matches!(kind, DiagnosticKind::OtlpLogs) {
         ExportLogsServiceRequest::decode(payload)
             .map_err(|_| BrokerError::Malformed("invalid OTLP log payload".into()))?
     } else {
         #[derive(serde::Deserialize)]
         struct Batch {
+            #[serde(deserialize_with = "bounded_log_events")]
             events: Vec<serde_json::Value>,
         }
         let batch: Batch = serde_json::from_slice(payload)
@@ -247,6 +303,9 @@ fn rewrite_logs(
                 })
                 .collect(),
         };
+        if scope.encoded_len() > MAX_LOG_PAYLOAD_BYTES {
+            return Err(oversized_export());
+        }
         ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
                 scope_logs: vec![scope.encode_to_vec()],
@@ -255,6 +314,7 @@ fn rewrite_logs(
         }
     };
     let install_id = handle.to_string();
+    let mut encoded_len = 0;
     for resource_logs in &mut export.resource_logs {
         let attrs = &mut resource_logs
             .resource
@@ -271,6 +331,11 @@ fn rewrite_logs(
             if !attrs.iter().any(|attr| attr.key == key) {
                 attrs.push(KeyValue::string(key, default.to_string()));
             }
+        }
+        // Bound amplification during the rewrite, not just at serialization.
+        encoded_len += prost::encoding::message::encoded_len(1, resource_logs);
+        if encoded_len > MAX_LOG_PAYLOAD_BYTES {
+            return Err(oversized_export());
         }
     }
     Ok(export.encode_to_vec())
@@ -427,8 +492,165 @@ async fn rewrite_crash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use platform_attestation::SystemClock;
+
+    struct NoopDetritus;
+
+    impl DetritusClient for NoopDetritus {
+        fn purge(&self, _handle: Uuid) -> Result<(), BrokerError> {
+            Ok(())
+        }
+        fn forward(&self, _envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
+            Ok(())
+        }
+    }
 
     const PROJECT: &str = "example-game";
+
+    #[test]
+    fn logs_reject_oversized_input_before_parsing() {
+        let payload = vec![0; MAX_LOG_PAYLOAD_BYTES + 1];
+        for kind in [DiagnosticKind::Logs, DiagnosticKind::OtlpLogs] {
+            assert_eq!(
+                rewrite_logs(kind, &payload, Uuid::nil(), "play", PROJECT),
+                Err(BrokerError::Malformed("log payload exceeds 4 MiB".into()))
+            );
+        }
+    }
+
+    #[test]
+    fn json_logs_reject_more_than_the_event_limit() {
+        let payload = format!("{{\"events\":[{}{{}}]}}", "{},".repeat(MAX_LOG_EVENTS - 1));
+        assert!(
+            rewrite_logs(
+                DiagnosticKind::Logs,
+                payload.as_bytes(),
+                Uuid::nil(),
+                "play",
+                PROJECT
+            )
+            .is_ok()
+        );
+        let payload = format!("{{\"events\":[{}{{}}]}}", "{},".repeat(MAX_LOG_EVENTS));
+        assert_eq!(
+            rewrite_logs(
+                DiagnosticKind::Logs,
+                payload.as_bytes(),
+                Uuid::nil(),
+                "play",
+                PROJECT
+            ),
+            Err(BrokerError::Malformed("invalid telemetry events".into()))
+        );
+    }
+
+    #[test]
+    fn logs_reject_exports_that_exceed_the_limit_after_rewriting() {
+        let padding = "x".repeat(MAX_LOG_PAYLOAD_BYTES - 64);
+        let json = format!(r#"{{"events":[{{"message":"{padding}"}}]}}"#);
+        let otlp = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                schema_url: padding,
+                ..ResourceLogs::default()
+            }],
+        }
+        .encode_to_vec();
+        for (kind, payload) in [
+            (DiagnosticKind::Logs, json.as_bytes()),
+            (DiagnosticKind::OtlpLogs, otlp.as_slice()),
+        ] {
+            assert!(payload.len() <= MAX_LOG_PAYLOAD_BYTES);
+            assert_eq!(
+                rewrite_logs(kind, payload, Uuid::nil(), "play", PROJECT),
+                Err(BrokerError::Malformed(
+                    "rewritten log export exceeds 4 MiB".into()
+                ))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn crash_uploads_can_exceed_the_log_payload_limit() {
+        let mut payload = b"--test\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{\"source\":{}}\r\n--test\r\nContent-Disposition: form-data; name=\"dump\"\r\n\r\n".to_vec();
+        let dump_start = payload.len();
+        payload.resize(dump_start + MAX_LOG_PAYLOAD_BYTES + 1, b'x');
+        payload.extend_from_slice(b"\r\n--test--\r\n");
+        let DiagnosticEnvelope::Crash { body, .. } = rewrite_crash(
+            payload.into(),
+            "multipart/form-data; boundary=test",
+            Uuid::nil(),
+            PROJECT,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected crash envelope");
+        };
+        assert!(body.len() > MAX_LOG_PAYLOAD_BYTES);
+        assert!(body.ends_with(b"x\r\n--test--\r\n"));
+    }
+
+    #[tokio::test]
+    async fn dropping_an_armed_forward_makes_the_deletion_due_and_releases_retention() {
+        assert_cancelled_forward_cleanup(Handle::current(), drop);
+    }
+
+    #[test]
+    fn a_discarded_finish_job_still_cleans_up_the_armed_forward() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = runtime.handle().clone();
+        drop(runtime);
+        assert_cancelled_forward_cleanup(handle, |forward| drop(forward.finish(200)));
+    }
+
+    fn assert_cancelled_forward_cleanup(runtime: Handle, cancel: impl FnOnce(InFlightForward)) {
+        struct TestClock;
+        impl InstantSource for TestClock {
+            fn now_secs(&self) -> u64 {
+                100
+            }
+        }
+
+        let now = TestClock.now_secs();
+        let queue = Arc::new(Mutex::new(DeletionQueue::default()));
+        let handle = Uuid::from_u128(1);
+        queue.lock().unwrap().start_forward(handle).unwrap();
+        crate::AuthorizedDeletion {
+            subject: "play".into(),
+            handle,
+            requested_at: now,
+            received_at: now,
+        }
+        .enqueue(&queue, &TestClock)
+        .unwrap();
+        crate::run_deletion_tick(&queue, &NoopDetritus, now).unwrap();
+        assert_eq!(queue.lock().unwrap().records()[&handle].done_at, Some(now));
+
+        // Drop the only sender when cancellation cleanup exits.
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        cancel(InFlightForward {
+            queue: Some(queue.clone()),
+            handle,
+            runtime,
+            guard: Some(Arc::new(sender)),
+        });
+        assert_eq!(
+            receiver.recv_timeout(std::time::Duration::from_secs(5)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        let record = queue.lock().unwrap().records()[&handle];
+        assert_eq!((record.done_at, record.next_attempt), (None, 0));
+        crate::run_deletion_tick(&queue, &NoopDetritus, now).unwrap();
+        assert_eq!(queue.lock().unwrap().records()[&handle].done_at, Some(now));
+        crate::run_deletion_tick(
+            &queue,
+            &NoopDetritus,
+            now + crate::install::DELETION_RETENTION_SECS,
+        )
+        .unwrap();
+        assert!(!queue.lock().unwrap().records().contains_key(&handle));
+    }
 
     #[tokio::test]
     async fn malformed_crash_parts_and_metadata_are_rejected() {
@@ -597,15 +819,6 @@ mod tests {
 
     #[test]
     fn forward_diagnostic_without_tokio_runtime_returns_storage_error() {
-        struct NoopDetritus;
-        impl DetritusClient for NoopDetritus {
-            fn purge(&self, _handle: Uuid) -> Result<(), BrokerError> {
-                Ok(())
-            }
-            fn forward(&self, _envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
-                Ok(())
-            }
-        }
         let dir = tempfile::tempdir().unwrap();
         let queue = Arc::new(Mutex::new(
             DeletionQueue::open(dir.path().join("install-deletions.json")).unwrap(),
@@ -616,6 +829,7 @@ mod tests {
             platform: "play",
             project: Arc::from(PROJECT),
             kind: DiagnosticKind::Logs,
+            guard: None,
         };
         let mut future =
             std::pin::pin!(pending.forward_diagnostic(&queue, Vec::new(), &SystemClock));
