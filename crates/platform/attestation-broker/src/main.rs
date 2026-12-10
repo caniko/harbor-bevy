@@ -550,7 +550,7 @@ async fn route(
             let authorized = broker
                 .lock()
                 .await
-                .authorize_deletion(token, &request, &signature, &now);
+                .authorize_deletion(token, &request, &signature, caller, &now);
             let authorized = match authorized {
                 Ok(authorized) => authorized,
                 Err(err) => return error_body(err),
@@ -560,7 +560,7 @@ async fn route(
             let writer = DELETION_WRITER.lock().await;
             let result = tokio::task::spawn_blocking(move || {
                 let _writer = writer;
-                authorized.enqueue(&queue)
+                authorized.enqueue(&queue, &now)
             })
             .await
             .unwrap_or(Err(BrokerError::Storage));
@@ -961,7 +961,7 @@ mod tests {
 
     fn test_token() -> String {
         let claims = json!({
-            "v": 1, "sub": "test-platform-subject", "exp": u64::MAX, "platform": "play",
+            "v": 1, "sub": "com.example.game", "exp": u64::MAX, "platform": "play",
             "protection": "verified_adult", "scopes": ["delete", "diagnostics"]
         });
         let encoded = URL_SAFE_NO_PAD.encode(claims.to_string());
@@ -974,7 +974,11 @@ mod tests {
     }
 
     fn deletion_body() -> (Value, uuid::Uuid) {
-        let key = Ed25519KeyPair::from_seed_unchecked(&[7; 32]).unwrap();
+        signed_deletion_body(7)
+    }
+
+    fn signed_deletion_body(seed: u8) -> (Value, uuid::Uuid) {
+        let key = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
         let request = DeleteRequest {
             install_pub: key.public_key().as_ref().try_into().unwrap(),
             requested_at: platform_attestation::SystemClock.now_secs(),
@@ -1077,6 +1081,50 @@ mod tests {
             assert_eq!(routes.post(path, v4, &json!({})).await.0, 400);
         }
         assert_eq!(routes.post(path, "::ffff:198.51.100.7", &body).await.0, 429);
+    }
+
+    #[tokio::test]
+    async fn play_deletion_quota_is_per_caller_prefix_not_package() {
+        let routes = Routes::new("http://127.0.0.1:9".into());
+        let path = "/v1/deletion";
+        for seed in 1..=17 {
+            let (body, _) = signed_deletion_body(seed);
+            assert_eq!(
+                routes
+                    .post(path, &format!("198.51.100.{seed}"), &body)
+                    .await
+                    .0,
+                200
+            );
+        }
+
+        // Distinct IPv6 addresses within the same /64 share one daily quota.
+        let (first, _) = signed_deletion_body(18);
+        let accepted = routes.post(path, "2001:db8:3:cafe::1", &first).await;
+        assert_eq!(accepted.0, 200);
+        for offset in 2..=16 {
+            let (body, _) = signed_deletion_body(17 + offset);
+            assert_eq!(
+                routes
+                    .post(path, &format!("2001:db8:3:cafe::{offset}"), &body)
+                    .await
+                    .0,
+                200
+            );
+        }
+        let (overflow, _) = signed_deletion_body(34);
+        assert_eq!(
+            routes.post(path, "2001:db8:3:cafe::17", &overflow).await.0,
+            429
+        );
+        assert_eq!(
+            routes.post(path, "2001:db8:3:cafe::17", &first).await,
+            accepted
+        );
+        assert_eq!(
+            routes.post(path, "2001:db8:3:caff::1", &overflow).await.0,
+            200
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

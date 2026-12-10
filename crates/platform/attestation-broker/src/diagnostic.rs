@@ -1,9 +1,11 @@
 use bytes::Bytes;
-use platform_attestation::InstantSource;
+use platform_attestation::{InstantSource, SystemClock};
 use prost::Message;
 use serde::de::{self, Deserialize, Deserializer, Visitor};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use tokio::runtime::Handle;
+use tokio::task::{JoinHandle, spawn_blocking};
 use uuid::Uuid;
 
 use crate::{BrokerError, DeletionQueue, DetritusClient};
@@ -38,12 +40,20 @@ pub struct PendingDiagnostic<'a, D> {
 impl<D: DetritusClient> PendingDiagnostic<'_, D> {
     pub async fn forward_diagnostic(
         self,
-        queue: &Mutex<DeletionQueue>,
+        queue: &Arc<Mutex<DeletionQueue>>,
         payload: Vec<u8>,
         clock: &impl InstantSource,
     ) -> Result<(), BrokerError> {
-        let lock = || queue.lock().map_err(|_| BrokerError::Storage);
-        lock()?.check_forward(self.handle)?;
+        let handle = self.handle;
+        let check_queue = Arc::clone(queue);
+        spawn_blocking(move || {
+            check_queue
+                .lock()
+                .map_err(|_| BrokerError::Storage)?
+                .check_forward(handle)
+        })
+        .await
+        .map_err(|_| BrokerError::Storage)??;
         let envelope = match self.kind {
             DiagnosticKind::Logs | DiagnosticKind::OtlpLogs => {
                 DiagnosticEnvelope::OtlpLogs(rewrite_logs(
@@ -59,11 +69,56 @@ impl<D: DetritusClient> PendingDiagnostic<'_, D> {
             }
         };
 
-        lock()?.start_forward(self.handle)?;
+        let queue = Arc::clone(queue);
+        let mut in_flight = spawn_blocking(move || {
+            queue
+                .lock()
+                .map_err(|_| BrokerError::Storage)?
+                .start_forward(handle)?;
+            Ok::<_, BrokerError>(InFlightForward {
+                queue: Some(queue),
+                handle,
+                runtime: Handle::current(),
+            })
+        })
+        .await
+        .map_err(|_| BrokerError::Storage)??;
         let forwarded = self.detritus.forward(envelope);
         // An upstream error can also follow a partial write; re-arm either way.
-        lock()?.finish_forward(self.handle, clock.now_secs())?;
+        in_flight
+            .finish(clock.now_secs())
+            .await
+            .map_err(|_| BrokerError::Storage)??;
         forwarded
+    }
+}
+
+struct InFlightForward {
+    queue: Option<Arc<Mutex<DeletionQueue>>>,
+    handle: Uuid,
+    runtime: Handle,
+}
+
+impl InFlightForward {
+    fn finish(&mut self, now: u64) -> JoinHandle<Result<(), BrokerError>> {
+        let queue = self.queue.take().expect("forward completes once");
+        let handle = self.handle;
+        self.runtime.spawn_blocking(move || {
+            queue
+                .lock()
+                .map_err(|_| BrokerError::Storage)?
+                .finish_forward(handle, now)
+        })
+    }
+}
+
+impl Drop for InFlightForward {
+    fn drop(&mut self) {
+        if self.queue.is_some() {
+            // Cancellation while awaiting start can drop its result after the
+            // blocking worker already registered the forward.
+            drop(self.finish(SystemClock.now_secs()));
+        }
     }
 }
 

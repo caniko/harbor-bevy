@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use platform_attestation::{IssuedNonces, caller_bucket};
+use platform_attestation::{InstantSource, IssuedNonces, caller_bucket};
 use serde::de::{self, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer, Serialize, Serializer as _};
 use uuid::Uuid;
@@ -20,7 +20,6 @@ pub const MAX_DELETION_RECORDS: usize = 100_000;
 pub const DELETION_TICK_SECS: u64 = 60;
 const DAY_SECS: u64 = 86_400;
 const MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY: usize = 16;
-const MAX_DELETION_SUBJECTS_PER_DAY: usize = 10_000;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -44,12 +43,18 @@ pub struct AuthorizedDeletion {
 
 impl AuthorizedDeletion {
     /// Persist the request, or return the original deadline for a retained handle.
-    pub fn enqueue(self, queue: &Mutex<DeletionQueue>) -> Result<u64, BrokerError> {
-        queue.lock().map_err(|_| BrokerError::Storage)?.enqueue(
+    pub fn enqueue(
+        self,
+        queue: &Mutex<DeletionQueue>,
+        clock: &impl InstantSource,
+    ) -> Result<u64, BrokerError> {
+        let mut queue = queue.lock().map_err(|_| BrokerError::Storage)?;
+        queue.enqueue(
             self.subject,
             self.handle,
             self.requested_at,
             self.received_at,
+            clock.now_secs(),
         )
     }
 }
@@ -193,12 +198,13 @@ impl DeletionQueue {
         Ok(())
     }
 
-    pub(crate) fn enqueue(
+    fn enqueue(
         &mut self,
         subject: String,
         handle: Uuid,
         requested_at: u64,
         received_at: u64,
+        admitted_at: u64,
     ) -> Result<u64, BrokerError> {
         if let Some(record) = self.records.get(&handle) {
             return Ok(record.deadline);
@@ -211,7 +217,7 @@ impl DeletionQueue {
             );
             return Err(BrokerError::ServiceUnavailable);
         }
-        let day = received_at / DAY_SECS;
+        let day = admitted_at / DAY_SECS;
         if day > self.subject_day {
             self.subject_day = day;
             self.subject_counts.clear();
@@ -220,7 +226,7 @@ impl DeletionQueue {
             Some(&count) if count >= MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY => {
                 return Err(BrokerError::RateLimited);
             }
-            None if self.subject_counts.len() >= MAX_DELETION_SUBJECTS_PER_DAY => {
+            None if self.subject_counts.len() >= MAX_DELETION_RECORDS => {
                 return Err(BrokerError::RateLimited);
             }
             _ => {}
@@ -662,21 +668,27 @@ mod tests {
             ..Default::default()
         };
         let handle = Uuid::from_u128(1);
-        let deadline = queue.enqueue("subject".into(), handle, 100, 50).unwrap();
+        let deadline = queue
+            .enqueue("subject".into(), handle, 100, 50, 50)
+            .unwrap();
         assert_eq!(queue.records()[&handle].requested_at, 50);
         let err = queue
-            .enqueue("subject".into(), Uuid::from_u128(2), 10, 10)
+            .enqueue("subject".into(), Uuid::from_u128(2), 10, 10, 10)
             .unwrap_err();
         assert_eq!(err, BrokerError::ServiceUnavailable);
         assert_eq!(err.http_status(), 503);
         assert_eq!(
-            queue.enqueue("subject".into(), handle, 100, 60).unwrap(),
+            queue
+                .enqueue("subject".into(), handle, 100, 60, 60)
+                .unwrap(),
             deadline
         );
         assert_eq!(queue.records().len(), 1);
         let late = DELETION_RETENTION_SECS + 100;
         assert_eq!(
-            queue.enqueue("subject".into(), handle, 100, late).unwrap(),
+            queue
+                .enqueue("subject".into(), handle, 100, late, late)
+                .unwrap(),
             deadline
         );
         assert_eq!(queue.records()[&handle].requested_at, 50);
@@ -689,7 +701,7 @@ mod tests {
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         fs::create_dir(&path).unwrap();
         let enqueue = |queue: &mut DeletionQueue, n| {
-            queue.enqueue("subject".into(), Uuid::from_u128(n as u128), 0, 0)
+            queue.enqueue("subject".into(), Uuid::from_u128(n as u128), 0, 0, 0)
         };
         assert_eq!(enqueue(&mut queue, 1_usize), Err(BrokerError::Storage));
         assert!(queue.records().is_empty());
@@ -701,9 +713,64 @@ mod tests {
             enqueue(&mut queue, MAX_NEW_HANDLES_PER_SUBJECT_PER_DAY + 1),
             Err(BrokerError::RateLimited)
         );
-        queue
-            .enqueue("subject".into(), Uuid::from_u128(100), 0, DAY_SECS)
-            .unwrap();
+    }
+
+    #[test]
+    fn delayed_deletion_spends_admission_day_quota_but_keeps_its_receipt() {
+        struct ClockAt(u64);
+        impl InstantSource for ClockAt {
+            fn now_secs(&self) -> u64 {
+                self.0
+            }
+        }
+
+        let queue = Mutex::new(DeletionQueue::default());
+        let submit = |n, received_at, admitted_at| {
+            AuthorizedDeletion {
+                subject: "subject".into(),
+                handle: Uuid::from_u128(n),
+                requested_at: u64::MAX,
+                received_at,
+            }
+            .enqueue(&queue, &ClockAt(admitted_at))
+        };
+        for n in 1..=16 {
+            submit(n, DAY_SECS - 1, DAY_SECS - 1).unwrap();
+        }
+        // The first admission after midnight was received on the old day.
+        let deadline = submit(17, DAY_SECS - 1, DAY_SECS).unwrap();
+        assert_eq!(deadline, deletion_deadline(u64::MAX, DAY_SECS - 1));
+        assert_eq!(
+            queue.lock().unwrap().records()[&Uuid::from_u128(17)].received_at,
+            DAY_SECS - 1
+        );
+        for n in 18..=32 {
+            submit(n, DAY_SECS, DAY_SECS).unwrap();
+        }
+        assert_eq!(
+            submit(33, DAY_SECS - 1, DAY_SECS),
+            Err(BrokerError::RateLimited)
+        );
+    }
+
+    #[test]
+    fn distinct_quota_subjects_can_fill_the_queue() {
+        let mut queue = DeletionQueue::default();
+        for n in 0..MAX_DELETION_RECORDS {
+            queue
+                .enqueue(n.to_string(), Uuid::from_u128(n as u128), 0, 0, 0)
+                .unwrap();
+        }
+        assert_eq!(
+            queue.enqueue(
+                "overflow".into(),
+                Uuid::from_u128(MAX_DELETION_RECORDS as u128),
+                0,
+                0,
+                0
+            ),
+            Err(BrokerError::ServiceUnavailable),
+        );
     }
 
     #[test]
@@ -717,13 +784,25 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), handle, requested_at, received_at)
+            .enqueue(
+                "subject".into(),
+                handle,
+                requested_at,
+                received_at,
+                received_at,
+            )
             .unwrap();
         run_deletion_tick(&queue, &detritus, received_at).unwrap();
         queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), pending, requested_at, received_at + 1)
+            .enqueue(
+                "subject".into(),
+                pending,
+                requested_at,
+                received_at + 1,
+                received_at + 1,
+            )
             .unwrap();
         detritus.fail.store(true, Ordering::Relaxed);
         let mut now = received_at + 1;
@@ -762,7 +841,7 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), handle, 100, 100)
+            .enqueue("subject".into(), handle, 100, 100, 100)
             .unwrap();
         let detritus = OnPurge(|handle| {
             let mut queue = queue.try_lock().expect("purge does not hold queue lock");
@@ -779,7 +858,7 @@ mod tests {
         let deadline = queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), handle, 90, 100)
+            .enqueue("subject".into(), handle, 90, 100, 100)
             .unwrap();
         let failing = FakeDetritus::default();
         failing.fail.store(true, Ordering::Relaxed);
@@ -789,7 +868,9 @@ mod tests {
             let backed_off = queue.records()[&handle];
             assert_eq!(backed_off.attempts, 1);
             assert_eq!(
-                queue.enqueue("subject".into(), handle, 90, 101).unwrap(),
+                queue
+                    .enqueue("subject".into(), handle, 90, 101, 101)
+                    .unwrap(),
                 deadline
             );
             assert_eq!(queue.records()[&handle], backed_off);
@@ -799,7 +880,9 @@ mod tests {
         let detritus = OnPurge(|handle| {
             let mut queue = queue.try_lock().expect("purge does not hold queue lock");
             assert_eq!(
-                queue.enqueue("subject".into(), handle, 90, due).unwrap(),
+                queue
+                    .enqueue("subject".into(), handle, 90, due, due)
+                    .unwrap(),
                 deadline
             );
         });
@@ -822,7 +905,7 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), handle, 0, now)
+            .enqueue("subject".into(), handle, 0, now, now)
             .unwrap();
         let detritus = FakeDetritus::default();
         detritus.fail.store(true, Ordering::Relaxed);
@@ -874,16 +957,16 @@ mod tests {
         queue
             .lock()
             .unwrap()
-            .enqueue("subject".into(), first, now, now)
+            .enqueue("subject".into(), first, now, now, now)
             .unwrap();
         let detritus = OnPurge(|handle| {
             assert_eq!(handle, first);
             let mut queue = queue.lock().unwrap();
             queue
-                .enqueue("subject".into(), Uuid::from_u128(2), 0, now)
+                .enqueue("subject".into(), Uuid::from_u128(2), 0, now, now)
                 .unwrap();
             queue
-                .enqueue("subject".into(), Uuid::from_u128(3), 0, now + 1)
+                .enqueue("subject".into(), Uuid::from_u128(3), 0, now + 1, now + 1)
                 .unwrap();
         });
         let log = capture_trace(|| run_deletion_tick(&queue, &detritus, now).unwrap());
@@ -915,7 +998,7 @@ mod tests {
         let path = dir.path().join(DELETION_QUEUE_FILENAME);
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         let handle = Uuid::from_u128(1);
-        queue.enqueue("subject".into(), handle, 10, 20).unwrap();
+        queue.enqueue("subject".into(), handle, 10, 20, 20).unwrap();
         assert!(matches!(
             DeletionQueue::open(path.clone()),
             Err(err) if err.kind() == io::ErrorKind::WouldBlock
@@ -1057,7 +1140,7 @@ mod tests {
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         assert!(state.is_dir());
         let handle = Uuid::from_u128(1);
-        let deadline = queue.enqueue("subject".into(), handle, 10, 20).unwrap();
+        let deadline = queue.enqueue("subject".into(), handle, 10, 20, 20).unwrap();
         drop(queue);
         assert_eq!(
             DeletionQueue::open(path).unwrap().records()[&handle].deadline,
@@ -1091,7 +1174,7 @@ mod tests {
         let path = dir.path().join(DELETION_QUEUE_FILENAME);
         let mut queue = DeletionQueue::open(path.clone()).unwrap();
         let handle = Uuid::from_u128(9);
-        queue.enqueue("subject".into(), handle, 10, 20).unwrap();
+        queue.enqueue("subject".into(), handle, 10, 20, 20).unwrap();
         drop(queue);
 
         let mut synced = Vec::new();

@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, Mutex};
 
 use attestation_broker::install::{DELETION_RETENTION_SECS, DELETION_SLA_SECS, source_handle};
 use attestation_broker::{
@@ -11,6 +12,7 @@ use platform_attestation::{AttestationPolicy, InstantSource, SteamTicket, Verifi
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 
 const NAMESPACE: &str = "example";
+const CALLER: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 fn config() -> BrokerConfig {
     BrokerConfig::new(
@@ -178,7 +180,7 @@ fn file_queues_survive_reopen() {
     let (request, sig) = deletion(1, NOW);
     let handle = source_handle(NAMESPACE, &request.install_pub);
     broker
-        .submit_deletion(&token, &request, &sig, &queue, &ClockAt(NOW))
+        .submit_deletion(&token, &request, &sig, &queue, CALLER, &ClockAt(NOW))
         .unwrap();
     let detritus = broker.detritus_client();
     run_deletion_tick(&queue, &*detritus, NOW).unwrap();
@@ -390,7 +392,14 @@ fn only_the_named_install_can_delete_and_replay_never_extends_its_deadline() {
     corrupt[0] ^= 1;
     for bad_signature in [corrupt, wrong_signature.as_ref().try_into().unwrap()] {
         let err = broker
-            .submit_deletion(&token, &request, &bad_signature, &queue, &ClockAt(NOW))
+            .submit_deletion(
+                &token,
+                &request,
+                &bad_signature,
+                &queue,
+                CALLER,
+                &ClockAt(NOW),
+            )
             .unwrap_err();
         assert_eq!(err, BrokerError::InvalidSignature);
         assert_eq!(err.http_status(), 403);
@@ -398,7 +407,7 @@ fn only_the_named_install_can_delete_and_replay_never_extends_its_deadline() {
     assert!(queue.lock().unwrap().records().is_empty());
 
     let deadline = broker
-        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
+        .submit_deletion(&token, &request, &signature, &queue, CALLER, &ClockAt(NOW))
         .expect("deletion accepted");
     let handle = source_handle(NAMESPACE, &request.install_pub);
     assert_eq!(deadline, NOW - 1 + DELETION_SLA_SECS);
@@ -408,7 +417,14 @@ fn only_the_named_install_can_delete_and_replay_never_extends_its_deadline() {
 
     let (newer, signature) = deletion(1, NOW + 10);
     let replay = broker
-        .submit_deletion(&token, &newer, &signature, &queue, &ClockAt(NOW + 2))
+        .submit_deletion(
+            &token,
+            &newer,
+            &signature,
+            &queue,
+            CALLER,
+            &ClockAt(NOW + 2),
+        )
         .unwrap();
     assert_eq!(replay, deadline);
     let record = queue.lock().unwrap().records()[&handle];
@@ -438,20 +454,24 @@ fn new_handle_quota_is_per_attested_subject_and_retries_are_free() {
         .unwrap()
         .token;
     let queue = Mutex::new(DeletionQueue::default());
-    let submit = |token, seed| {
+    let submit = |token, seed, caller| {
         let (request, signature) = deletion(seed, NOW);
-        broker.submit_deletion(token, &request, &signature, &queue, &ClockAt(NOW))
+        broker.submit_deletion(token, &request, &signature, &queue, caller, &ClockAt(NOW))
     };
-    let deadline = submit(&token, 1).unwrap();
+    let deadline = submit(&token, 1, CALLER).unwrap();
     for _ in 0..16 {
-        assert_eq!(submit(&token, 1), Ok(deadline));
+        assert_eq!(submit(&token, 1, CALLER), Ok(deadline));
     }
     for seed in 2..=16 {
-        submit(&token, seed).unwrap();
+        submit(&token, seed, CALLER).unwrap();
     }
-    assert_eq!(submit(&token, 17), Err(BrokerError::RateLimited));
-    assert_eq!(submit(&token, 1), Ok(deadline));
-    assert_eq!(submit(&other_token, 17), Ok(deadline));
+    let different_caller = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    assert_eq!(
+        submit(&token, 17, different_caller),
+        Err(BrokerError::RateLimited)
+    );
+    assert_eq!(submit(&token, 1, CALLER), Ok(deadline));
+    assert_eq!(submit(&other_token, 17, CALLER), Ok(deadline));
 }
 
 #[test]
@@ -466,7 +486,7 @@ fn signed_zero_timestamp_is_clamped_and_tombstone_lives_until_receipt_plus_reten
     let queue = Mutex::new(DeletionQueue::default());
     let record = || queue.lock().unwrap().records().get(&handle).copied();
     let deadline = broker
-        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
+        .submit_deletion(&token, &request, &signature, &queue, CALLER, &ClockAt(NOW))
         .unwrap();
     assert_eq!(
         record().unwrap().requested_at,
@@ -516,7 +536,7 @@ async fn adult_diagnostics_forward_allowed_then_withdrawn_and_tombstoned_refused
         .verify_token(&token, &ClockAt(NOW))
         .expect("token verifies");
     assert!(scoped.scopes.contains(&Scope::Diagnostics));
-    let queue = Mutex::new(DeletionQueue::default());
+    let queue = Arc::new(Mutex::new(DeletionQueue::default()));
     let (request, signature) = deletion(1, NOW);
     let pending = broker
         .begin_diagnostic(
@@ -548,7 +568,7 @@ async fn adult_diagnostics_forward_allowed_then_withdrawn_and_tombstoned_refused
     );
 
     broker
-        .submit_deletion(&token, &request, &signature, &queue, &ClockAt(NOW))
+        .submit_deletion(&token, &request, &signature, &queue, CALLER, &ClockAt(NOW))
         .unwrap();
     let result = broker
         .begin_diagnostic(
@@ -609,7 +629,7 @@ fn a_forward_that_finishes_after_the_purge_rearms_the_persisted_tombstone() {
     let handle = source_handle(NAMESPACE, &request.install_pub);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(DELETION_QUEUE_FILENAME);
-    let queue = Mutex::new(DeletionQueue::open(path.clone()).unwrap());
+    let queue = Arc::new(Mutex::new(DeletionQueue::open(path.clone()).unwrap()));
     let pending = broker
         .begin_diagnostic(
             &token,
@@ -633,7 +653,7 @@ fn a_forward_that_finishes_after_the_purge_rearms_the_persisted_tombstone() {
         });
         arrived.recv_timeout(Duration::from_secs(5)).unwrap();
         broker
-            .submit_deletion(&token, &request, &signature, queue, &ClockAt(NOW))
+            .submit_deletion(&token, &request, &signature, queue, CALLER, &ClockAt(NOW))
             .unwrap();
         let detritus = broker.detritus_client();
         run_deletion_tick(queue, &*detritus, NOW + 1).unwrap();
@@ -690,6 +710,41 @@ fn missing_secrets_refuse_to_serve() {
     )
     .expect_err("missing detritus bearer refuses");
     assert_eq!(err, BrokerError::Misconfigured("detritus bearer"));
+}
+
+#[test]
+fn detritus_project_must_be_a_lowercase_storage_component() {
+    for project in [
+        "",
+        "Demo",
+        ".",
+        "..",
+        "a/b",
+        "a b",
+        "a:1",
+        "café",
+        &"a".repeat(65),
+    ] {
+        let mut config = config();
+        config.detritus_project = project.into();
+        let error = Broker::new(
+            config,
+            &secrets(),
+            steam_api(steam_ok()),
+            FakeDetritus::default(),
+        )
+        .expect_err(project);
+        assert_eq!(error, BrokerError::Misconfigured("Detritus project"));
+    }
+    let mut config = config();
+    config.detritus_project = format!("demo-1_{}.", "a".repeat(56)).into();
+    Broker::new(
+        config,
+        &secrets(),
+        steam_api(steam_ok()),
+        FakeDetritus::default(),
+    )
+    .unwrap();
 }
 
 #[test]

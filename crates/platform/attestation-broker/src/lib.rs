@@ -25,7 +25,7 @@ use hmac::{Hmac, Mac};
 use platform_attestation::{
     AgeRangeSource, AppBinding, AttestationPolicy, InstantSource, IssuedNonces, MemoryNonceCache,
     NonceRefusal, Platform, ProtectionClass, SteamTicket, VerifiedAgeSignal, VerifyError,
-    verify_play, verify_steam,
+    caller_bucket, verify_play, verify_steam,
 };
 use sha2::Sha256;
 
@@ -699,7 +699,16 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         {
             return Err(BrokerError::Misconfigured("diagnostics namespace"));
         }
-        if config.detritus_project.trim().is_empty() {
+        let project = config.detritus_project.as_ref();
+        if project.is_empty()
+            || project.len() > 64
+            || matches!(project, "." | "..")
+            || !project.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'_' | b'.')
+            })
+        {
             return Err(BrokerError::Misconfigured("Detritus project"));
         }
         Ok(Self {
@@ -994,18 +1003,19 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         self.deletion_rate_limit.admit(caller, clock.now_secs())
     }
 
-    /// Accept a signed deletion request under any live delete grant. The
-    /// authenticated subject is not needed to identify the install.
+    /// Accept a signed deletion under any live delete grant. The public key
+    /// identifies the install; the caller prefix keys the quota for Play.
     pub fn submit_deletion(
         &self,
         token: &str,
         request: &diagnostics_policy::DeleteRequest,
         signature: &[u8; 64],
         queue: &Mutex<DeletionQueue>,
+        caller: IpAddr,
         clock: &impl InstantSource,
     ) -> Result<u64, BrokerError> {
-        self.authorize_deletion(token, request, signature, clock)?
-            .enqueue(queue)
+        self.authorize_deletion(token, request, signature, caller, clock)?
+            .enqueue(queue, clock)
     }
 
     /// Validate a signed deletion without touching the queue. Persist the
@@ -1015,6 +1025,7 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         token: &str,
         request: &diagnostics_policy::DeleteRequest,
         signature: &[u8; 64],
+        caller: IpAddr,
         clock: &impl InstantSource,
     ) -> Result<AuthorizedDeletion, BrokerError> {
         let scoped = self.require_scope(token, Scope::Delete, clock)?;
@@ -1025,7 +1036,10 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
             )
             .map_err(|_| BrokerError::InvalidSignature)?;
         Ok(AuthorizedDeletion {
-            subject: scoped.sub,
+            subject: match scoped.platform {
+                Platform::Steam => scoped.sub,
+                Platform::Play => format!("play-caller:{}", caller_bucket(caller)),
+            },
             handle: install::source_handle(
                 &self.config.diagnostics_namespace,
                 &request.install_pub,
