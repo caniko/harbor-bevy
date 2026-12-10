@@ -12,6 +12,7 @@ description = "Feature-gated facade for Harbor's Bevy plugins and platform utili
 default = ["core"]
 core = ["dep:harbor-bevy-core"]
 thespan = ["dep:thespan_bevy"]
+webrtc = ["thespan", "thespan_bevy/webrtc"]
 legacy-raw-codec = ["thespan", "thespan_bevy/legacy-raw-codec"]
 session-isolation = ["thespan", "thespan_bevy/session-isolation"]
 ui = ["dep:harbor-bevy-ui"]

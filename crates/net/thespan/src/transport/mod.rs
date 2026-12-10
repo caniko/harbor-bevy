@@ -8,6 +8,7 @@ pub mod libp2p_internet;
 mod message_kind;
 #[cfg(feature = "steam")]
 pub mod steam;
+#[cfg(feature = "webrtc")]
 pub mod webrtc;
 
 pub use error::TransportError;

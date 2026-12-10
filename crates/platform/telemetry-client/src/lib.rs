@@ -31,6 +31,8 @@ pub enum ClientError {
     InvalidEndpoint,
     #[error("telemetry HTTP transport failed")]
     Transport(#[source] reqwest::Error),
+    #[error("telemetry HTTP client setup failed")]
+    ClientBuild(#[from] http_client::BuildError),
     #[error("telemetry endpoint returned HTTP {0}")]
     Status(StatusCode),
     #[error("telemetry response exceeds {MAX_RESPONSE_BYTES} bytes")]
@@ -59,11 +61,12 @@ impl TelemetryClient {
     pub fn new(routes: EndpointRoutes) -> Result<Self, ClientError> {
         validate_endpoint(&routes.event)?;
         validate_endpoint(&routes.batch)?;
-        let client = http_client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()?;
+        let client = http_client::build(|builder| {
+            builder
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+        })?;
         Ok(Self { client, routes })
     }
 

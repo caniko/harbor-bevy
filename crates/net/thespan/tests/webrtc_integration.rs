@@ -1,5 +1,7 @@
 //! Integration tests for WebRTC Direct networking through thespan.
 
+#![cfg(feature = "webrtc")]
+
 use std::time::{Duration, Instant};
 
 use thespan::actor::commands::NetworkCommand;

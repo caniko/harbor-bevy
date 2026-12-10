@@ -14,7 +14,9 @@ pub mod traits;
 
 pub use change_notifier::{AppChangeNotifierExt, ComponentChanged, ResourceChanged};
 pub use fatal::{FatalCode, GracefulShutdownPlugin, GracefulShutdownRequest, LastFatalExit};
-pub use file_store::{DurableFileStore, DurableStoreError, FileStore, FileStoreError};
+pub use file_store::{
+    DurableFileStore, DurableStoreError, FileStore, FileStoreError, create_dir_all_synced,
+};
 pub use identity::AppIdentity;
 pub use observer_ordering::{AppObserverOrderingExt, ObserverNameExt, ObserverOrderingPlugin};
 pub use phase::{ActionReady, PhaseReadiness, PhaseReadinessTracker, PhaseTimer};
@@ -50,10 +52,19 @@ fn write_then_rename(
     temporary: &std::path::Path,
     destination: &std::path::Path,
     bytes: &[u8],
+    open_temporary: impl FnOnce(&std::path::Path) -> std::io::Result<std::fs::File>,
 ) -> std::io::Result<()> {
+    use std::{fs, io::Write};
+
     #[cfg(unix)]
     let parent = open_sync_directory(parent_dir(destination))?;
-    write_synced_then_rename(temporary, destination, bytes)?;
+    let mut file = open_temporary(temporary)?;
+    let result = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if let Err(error) = result.and_then(|()| fs::rename(temporary, destination)) {
+        let _ = fs::remove_file(temporary);
+        return Err(error);
+    }
     #[cfg(unix)]
     parent.sync_all()?;
     Ok(())
@@ -80,21 +91,4 @@ fn parent_dir(path: &std::path::Path) -> &std::path::Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."))
-}
-
-fn write_synced_then_rename(
-    temporary: &std::path::Path,
-    destination: &std::path::Path,
-    bytes: &[u8],
-) -> std::io::Result<()> {
-    use std::{fs, io::Write};
-
-    let mut file = fs::File::create_new(temporary)?;
-    let result = file.write_all(bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let result = result.and_then(|()| fs::rename(temporary, destination));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
 }

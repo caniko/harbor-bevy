@@ -123,7 +123,12 @@ pub fn write_progress_heartbeat(
             fs::create_dir_all(parent)?;
         }
         let bytes = serde_json::to_vec(&heartbeat)?;
-        write_then_rename(&temporary_path(&config.path), &config.path, &bytes)
+        write_then_rename(
+            &temporary_path(&config.path),
+            &config.path,
+            &bytes,
+            |path| fs::File::create_new(path),
+        )
     })();
     if let Err(error) = result {
         warn!(

@@ -38,7 +38,6 @@ too_many_lines = "allow"                            # Bevy systems and scenario 
 type_complexity = "allow"                           # ECS query/filter types are verbose but local and explicit.
 uninlined_format_args = "allow"                     # Captured format-arg style is cosmetic churn, not a correctness signal.
 assigning_clones = "allow"                          # Mechanical cleanup; keep visible in the policy doc until an autofix-only pass lands.
-assert_is_empty = "allow"                           # New in clippy 0.1.100; its rewrites need type ascriptions (`assert_eq!(x, [] as [T; 0])`), less readable than `assert!(x.is_empty())`.
 bool_to_int_with_if = "allow"                       # Mechanical cleanup; no correctness value compared with the current phase risk.
 case_sensitive_file_extension_comparisons = "allow" # CLI/test tools inspect controlled log filenames.
 cast_lossless = "allow"                             # Cast cleanup is deferred to a focused correctness pass with per-site invariants.

@@ -46,6 +46,7 @@ pub enum TransportType {
     /// LAN: QUIC over UDP with direct dial or rendezvous discovery.
     Lan(LanConfig),
     /// WebRTC Direct over UDP. Dial addresses must include the listener's certhash.
+    #[cfg(feature = "webrtc")]
     WebRtc(WebRtcConfig),
     /// Internet: TCP + QUIC, optionally with Circuit Relay v2 + dcutr
     /// for NAT traversal; discovery can flow through the rendezvous service.
@@ -87,6 +88,7 @@ impl Default for LanConfig {
 /// WebRTC Direct uses libp2p `/webrtc-direct` multiaddrs. A listening peer's
 /// externally usable address includes a certificate hash appended by libp2p in
 /// the `ListenStartedEvent`; joiners must dial that full address.
+#[cfg(feature = "webrtc")]
 pub struct WebRtcConfig {
     /// Port to listen on. Use 0 for OS-assigned.
     pub listen_port: u16,
@@ -105,6 +107,7 @@ pub struct WebRtcConfig {
     pub certificate_pem: Option<String>,
 }
 
+#[cfg(feature = "webrtc")]
 impl Default for WebRtcConfig {
     fn default() -> Self {
         Self {

@@ -1,0 +1,17 @@
+[ci]
+provider = "actions"
+platform = "github"
+push_branches = ["trunk"]
+runtime = "nix"
+runner = "ubuntu-24.04"
+publish_crates = false
+workspace = true
+workspace_strategy = "aggregate"
+all_features = false
+check_command = "bash scripts/check-ci.sh"
+
+[ci.extra_env]
+CARGO_BUILD_JOBS = "2"
+CARGO_INCREMENTAL = "0"
+CARGO_PROFILE_DEV_DEBUG = "0"
+CARGO_PROFILE_TEST_DEBUG = "0"

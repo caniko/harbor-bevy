@@ -24,6 +24,8 @@ use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, renameat, statat, unli
 
 use crate::{AppIdentity, open_sync_directory, parent_dir, write_then_rename};
 
+const DEFAULT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// A typed, file-backed key-value store rooted in an application-controlled directory.
 ///
 /// Each key maps to `{key}.bin`. The default store does no I/O: writes and removals
@@ -66,6 +68,10 @@ impl FileStore {
     }
 
     /// Serialize the value and atomically replace any previous value.
+    ///
+    /// Syncs the file and, on Unix, the directory entries. A disabled store
+    /// does nothing; use [`Self::set_durable`] to require persistence.
+    /// Archives larger than 64 MiB are rejected before replacing the old value.
     pub fn set<T>(&self, key: &str, value: &T) -> Result<(), FileStoreError>
     where
         T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, Error>>,
@@ -73,24 +79,50 @@ impl FileStore {
         let Some(path) = self.key_path(key)? else {
             return Ok(());
         };
+        Self::write_value(&path, value)
+    }
+
+    /// Like [`Self::set`], but a disabled store returns a not-found error.
+    /// An error syncing the store directory can occur after replacement.
+    pub fn set_durable<T>(&self, key: &str, value: &T) -> Result<(), FileStoreError>
+    where
+        T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, Error>>,
+    {
+        Self::write_value(&self.read_path(key)?, value)
+    }
+
+    fn write_value<T>(path: &Path, value: &T) -> Result<(), FileStoreError>
+    where
+        T: for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, Error>>,
+    {
         let bytes = rkyv::to_bytes::<Error>(value).map_err(FileStoreError::Serialize)?;
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+        if bytes.len() > DEFAULT_MAX_BYTES {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "archive exceeds 64 MiB").into());
         }
+        create_dir_all_synced(parent_dir(path))?;
         let temporary = path.with_file_name(format!(".store-{}.tmp", uuid::Uuid::new_v4()));
-        write_then_rename(&temporary, &path, &bytes)?;
+        write_then_rename(&temporary, path, &bytes, |temporary| {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(temporary)
+        })?;
         Ok(())
     }
 
-    /// Load and validate the archive associated with `key`.
+    /// Load and validate the archive, rejecting files over 64 MiB.
+    /// Use [`Self::get_bounded`] to set a different limit.
     pub fn get<T>(&self, key: &str) -> Result<T, FileStoreError>
     where
         T: Archive,
         T::Archived:
             for<'a> CheckBytes<HighValidator<'a, Error>> + Deserialize<T, HighDeserializer<Error>>,
     {
-        let bytes = fs::read(self.read_path(key)?)?;
-        decode(&bytes)
+        self.get_bounded(key, DEFAULT_MAX_BYTES)
     }
 
     /// Load and validate an archive, rejecting files larger than `max_bytes` before decoding.
@@ -100,8 +132,9 @@ impl FileStore {
         T::Archived:
             for<'a> CheckBytes<HighValidator<'a, Error>> + Deserialize<T, HighDeserializer<Error>>,
     {
-        let bytes = read_bounded(File::open(self.read_path(key)?)?, max_bytes)?;
-        decode(&bytes)
+        let file = File::open(self.read_path(key)?)?;
+        let bytes: AlignedVec<16> = read_bounded(&file, max_bytes)?;
+        rkyv::from_bytes::<T, Error>(&bytes).map_err(FileStoreError::Deserialize)
     }
 
     /// Remove the stored value. A missing value is not an error.
@@ -122,33 +155,94 @@ impl FileStore {
     }
 
     fn key_path(&self, key: &str) -> Result<Option<PathBuf>, FileStoreError> {
-        if matches!(key, "" | "." | "..") || key.contains(['/', '\\', ':', '\0']) {
+        const DOS_DEVICES: [&str; 30] = [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+            "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³", "CONIN$", "CONOUT$",
+        ];
+        let stem = key.split('.').next().unwrap_or(key).trim_end_matches(' ');
+        if key.is_empty()
+            || key.contains(['/', '\\', ':', '<', '>', '"', '|', '?', '*'])
+            || key.chars().any(char::is_control)
+            || key.ends_with([' ', '.'])
+            || DOS_DEVICES
+                .iter()
+                .any(|device| stem.eq_ignore_ascii_case(device))
+        {
             return Err(FileStoreError::InvalidKey(key.to_owned()));
         }
         Ok(self.dir.as_ref().map(|dir| dir.join(format!("{key}.bin"))))
     }
 }
 
-fn decode<T>(bytes: &[u8]) -> Result<T, FileStoreError>
-where
-    T: Archive,
-    T::Archived:
-        for<'a> CheckBytes<HighValidator<'a, Error>> + Deserialize<T, HighDeserializer<Error>>,
-{
-    let mut aligned = AlignedVec::<16>::with_capacity(bytes.len());
-    aligned.extend_from_slice(bytes);
-    rkyv::from_bytes::<T, Error>(&aligned).map_err(FileStoreError::Deserialize)
+/// Create a directory and persist its entry and any newly created ancestors
+/// on Unix. Callers publishing files must sync the leaf after publication.
+#[cfg(unix)]
+pub fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    create_dir_all_with_sync(dir, open_sync_directory, |_, file| file.sync_all())
 }
 
-fn read_bounded(file: impl Read, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take((max_bytes as u64).saturating_add(1))
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > max_bytes {
-        return Err(io::Error::new(
-            ErrorKind::InvalidData,
-            "file byte limit exceeded",
-        ));
+#[cfg(unix)]
+fn create_dir_all_with_sync(
+    dir: &Path,
+    mut open: impl FnMut(&Path) -> io::Result<fs::File>,
+    mut sync: impl FnMut(&Path, fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cursor = dir;
+    loop {
+        match fs::metadata(cursor) {
+            Ok(metadata) if metadata.is_dir() => break,
+            Ok(_) => return Err(ErrorKind::NotADirectory.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        if cursor.parent().is_none() {
+            return fs::create_dir_all(dir);
+        }
+        let parent = parent_dir(cursor);
+        missing.push((cursor, parent));
+        cursor = parent;
+    }
+
+    // Retry an ancestor sync that may have failed on a previous call. The
+    // pre-existing directory can still be usable below a search-only parent.
+    if cursor.parent().is_some()
+        && let Err(error) = open(parent_dir(cursor)).and_then(|file| sync(parent_dir(cursor), file))
+        && error.kind() != ErrorKind::PermissionDenied
+    {
+        return Err(error);
+    }
+    for (child, parent) in missing.into_iter().rev() {
+        let directory = open(parent)?;
+        match fs::create_dir(child) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists && child.is_dir() => {}
+            Err(error) => return Err(error),
+        }
+        sync(parent, directory)?;
+    }
+    Ok(())
+}
+
+/// Create all missing directories (directory sync is supported only on Unix).
+#[cfg(not(unix))]
+pub fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    fs::create_dir_all(dir)
+}
+
+fn read_bounded<B: Default + Write>(file: &File, max_bytes: usize) -> io::Result<B> {
+    let limit = max_bytes as u64;
+    let limit_exceeded = || io::Error::new(ErrorKind::InvalidData, "file byte limit exceeded");
+    if file.metadata()?.len() > limit {
+        return Err(limit_exceeded());
+    }
+    let mut bytes = B::default();
+    if io::copy(&mut file.take(limit.saturating_add(1)), &mut bytes)? > limit {
+        return Err(limit_exceeded());
     }
     Ok(bytes)
 }
@@ -295,7 +389,7 @@ impl DurableFileStore {
         self.check_usable()?;
         Ok(self
             .open_payload(false)?
-            .map(|file| read_bounded(file, Self::MAX_BYTES))
+            .map(|file| read_bounded(&file, Self::MAX_BYTES))
             .transpose()?)
     }
 
@@ -328,8 +422,8 @@ impl DurableFileStore {
     /// If either the payload or directory sync fails, reopen before trying again.
     pub fn recover_durable(&mut self) -> Result<Option<Vec<u8>>, DurableStoreError> {
         self.check_usable()?;
-        let bytes = if let Some(mut file) = self.open_payload(true)? {
-            let bytes = read_bounded(&mut file, Self::MAX_BYTES)?;
+        let bytes = if let Some(file) = self.open_payload(true)? {
+            let bytes = read_bounded(&file, Self::MAX_BYTES)?;
             if let Err(error) = file.sync_all() {
                 self.uncertain = true;
                 return Err(DurableStoreError::PayloadSync(error));
@@ -515,6 +609,60 @@ fn check_regular_file(path: &Path) -> io::Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn directory_sync_failure_prevents_descendant_creation_and_is_retried() {
+    let base = tempfile::tempdir().unwrap();
+    let ancestor = base.path().join("ancestor");
+    let middle = ancestor.join("middle");
+    let leaf = middle.join("leaf");
+    let error = create_dir_all_with_sync(&leaf, open_sync_directory, |parent, file| {
+        if parent == ancestor {
+            return Err(io::Error::other("injected directory sync failure"));
+        }
+        file.sync_all()
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other);
+    assert!(middle.is_dir());
+    assert!(!leaf.exists());
+
+    let mut synced = Vec::new();
+    create_dir_all_with_sync(&leaf, open_sync_directory, |parent, file| {
+        if parent == ancestor {
+            assert!(!leaf.exists(), "descendant created before ancestor sync");
+        }
+        synced.push(parent.to_owned());
+        file.sync_all()
+    })
+    .unwrap();
+    assert_eq!(synced, [ancestor, middle]);
+    assert!(leaf.is_dir());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn directory_open_denial_precedes_leaf_creation() {
+    let base = tempfile::tempdir().unwrap();
+    let parent = base.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let leaf = parent.join("leaf");
+    let error = create_dir_all_with_sync(
+        &leaf,
+        |path| {
+            if path == parent {
+                assert!(!leaf.exists(), "leaf created before opening parent");
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            open_sync_directory(path)
+        },
+        |_, file| file.sync_all(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(!leaf.exists());
 }
 
 #[cfg(all(test, unix))]

@@ -60,6 +60,33 @@ in {
       default = "http://127.0.0.1:4317";
       description = "Telemetry upstream URL.";
     };
+    detritusProject = mkOption {
+      type = types.nonEmptyStr;
+      description = "Detritus project used for diagnostic uploads and purges.";
+    };
+    diagnosticsNamespace = mkOption {
+      type = types.strMatching "[A-Za-z0-9_.-]+";
+      description = "Client-matching namespace for diagnostic deletion signatures and source IDs.";
+    };
+    detritusPurgeUrl = mkOption {
+      type = types.nullOr types.nonEmptyStr;
+      default = null;
+      description = "Override the purge endpoint; null appends /v1/admin/purge-source to detritusUrl.";
+    };
+    repurgeOnStart = mkOption {
+      type = types.bool;
+      default = false;
+      description = "Re-arm retained deletions on startup after restoring an upstream backup. Disable after recovery.";
+    };
+    clientIpHeader = mkOption {
+      type = types.nullOr (types.strMatching "[!#$%&'*+.^_`|~0-9A-Za-z-]+");
+      default = null;
+      description = ''
+        Header used for nonce and deletion rate limits. Set only behind a trusted
+        proxy that overwrites it or appends the client IP to the last header line.
+        Null uses the socket peer address.
+      '';
+    };
     stateDir = mkOption {
       type = types.strMatching "[A-Za-z0-9_][A-Za-z0-9_.-]*";
       default = "attestation-broker";
@@ -85,21 +112,30 @@ in {
           PLAY_INTEGRITY_SERVICE_ACCOUNT_FILE = "%d/play-integrity-service-account";
         };
       serviceConfig = {
-        ExecStart = utils.escapeSystemdExecArgs [
-          "${cfg.package}/bin/attestation-broker"
-          "--bind"
-          cfg.bind
-          "--steam-app-id"
-          cfg.steamAppId
-          "--play-package"
-          cfg.playPackage
-          "--play-age-hash-domain"
-          cfg.playAgeHashDomain
-          "--detritus-url"
-          cfg.detritusUrl
-          "--data-dir"
-          "/var/lib/${cfg.stateDir}"
-        ];
+        ExecStart = utils.escapeSystemdExecArgs (
+          [
+            "${cfg.package}/bin/attestation-broker"
+            "--bind"
+            cfg.bind
+            "--steam-app-id"
+            cfg.steamAppId
+            "--play-package"
+            cfg.playPackage
+            "--play-age-hash-domain"
+            cfg.playAgeHashDomain
+            "--detritus-url"
+            cfg.detritusUrl
+            "--detritus-project"
+            cfg.detritusProject
+            "--diagnostics-namespace"
+            cfg.diagnosticsNamespace
+            "--data-dir"
+            "/var/lib/${cfg.stateDir}"
+          ]
+          ++ lib.optionals (cfg.detritusPurgeUrl != null) ["--detritus-purge-url" cfg.detritusPurgeUrl]
+          ++ lib.optional cfg.repurgeOnStart "--repurge-on-start"
+          ++ lib.optionals (cfg.clientIpHeader != null) ["--client-ip-header" cfg.clientIpHeader]
+        );
         LoadCredential =
           lib.mapAttrsToList
           (name: path: "${name}:${lib.replaceStrings ["%"] ["%%"] path}")

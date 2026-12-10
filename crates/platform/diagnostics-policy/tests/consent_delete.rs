@@ -1,18 +1,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use diagnostics_policy::{
-    Consent, DELETION_SLA_DAYS, DeleteRequest, LOG_RETENTION_DAYS, LocalDelete, ProfileKind,
-    Purpose, QueueState, RetentionCap, RetentionKind, SAFETY_REPORT_RETENTION_DAYS, Signer,
-    apply_local_delete, expired, may_collect, sign_deletion, withdraw,
+    Consent, DeleteRequest, LOG_RETENTION_DAYS, LocalDelete, ProfileKind, Purpose, QueueState,
+    RetentionCap, RetentionKind, SAFETY_REPORT_RETENTION_DAYS, apply_local_delete, expired,
+    may_collect, withdraw,
 };
-
-struct Echo;
-
-impl Signer for Echo {
-    fn sign(&self, bytes: &[u8]) -> Vec<u8> {
-        bytes.to_vec()
-    }
-}
 
 fn t0() -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_700_000_000)
@@ -149,9 +141,13 @@ fn child_can_still_delete() {
 }
 
 #[test]
-fn deletion_sla_is_thirty_days() {
-    let request = DeleteRequest { now: t0() };
-    assert_eq!(request.server_deadline(), t0() + days(DELETION_SLA_DAYS));
-    let signed = sign_deletion(&request, &Echo);
-    assert_eq!(signed.len(), 8);
+fn deletion_signature_input_matches_the_installation_wire_format() {
+    let request = DeleteRequest {
+        install_pub: [0x42; 32],
+        requested_at: 0x0102_0304_0506_0708,
+    };
+    let mut expected = b"example/diagnostics-delete/v1".to_vec();
+    expected.extend_from_slice(&[0x42; 32]);
+    expected.extend_from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]);
+    assert_eq!(request.canonical_bytes("example"), expected);
 }

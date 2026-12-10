@@ -1,5 +1,11 @@
 # harbor-bevy
 
+<!-- simit:badges:start -->
+
+[![CI](https://img.shields.io/badge/CI-managed-2088ff)](.github/workflows/ci.yaml)
+
+<!-- simit:badges:end -->
+
 Bevy 0.20.1 tooling and replication crates. The minimum supported Rust
 version is 1.97.1. Licensed under MIT OR Apache-2.0.
 

@@ -22,7 +22,7 @@ pub use thespan::{
     CommandHandle, CommandSendError, DIRECT_SESSION_MAX_BYTES, EventReceiver,
     GAMEPLAY_MESSAGE_MAX_BYTES, GOSSIPSUB_MAX_TRANSMIT_SIZE, InternetConfig, LanConfig, Multiaddr,
     NetworkCommand, PreRunHook, PreRunWithCleanup, STATE_SYNC_MESSAGE_MAX_BYTES, SwarmSender,
-    ThespanConfig, TransportError, TransportMessageKind, TransportType, WebRtcConfig,
+    ThespanConfig, TransportError, TransportMessageKind, TransportType,
     ed25519_public_key_from_peer_id, identity,
 };
 
@@ -31,7 +31,8 @@ pub use thespan::PeerId;
 
 // The WebRTC listener certificate generator, so the persistence layer can keep
 // a listener's `/certhash/...` stable across restarts.
-pub use thespan::transport::webrtc::generate_certificate_pem;
+#[cfg(feature = "webrtc")]
+pub use thespan::{WebRtcConfig, transport::webrtc::generate_certificate_pem};
 
 // ---------------------------------------------------------------------------
 // Network event wrapper types

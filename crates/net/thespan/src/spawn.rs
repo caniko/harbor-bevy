@@ -239,6 +239,7 @@ pub fn spawn_with_lifecycle(
         TransportType::Lan(lan_config) => {
             spawn_lan_actor(lan_config, thespan_config, keypair, pre_run_hook)
         }
+        #[cfg(feature = "webrtc")]
         TransportType::WebRtc(webrtc_config) => {
             spawn_webrtc_actor(webrtc_config, thespan_config, keypair, pre_run_hook)
         }
@@ -422,6 +423,7 @@ fn spawn_lan_actor(
     )
 }
 
+#[cfg(feature = "webrtc")]
 fn spawn_webrtc_actor(
     config: crate::config::WebRtcConfig,
     thespan_config: ThespanConfig,

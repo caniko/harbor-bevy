@@ -40,7 +40,9 @@ pub use actor::events::{ActorErrorKind, ActorEvent};
 pub use actor::network::BYE_MARKER;
 #[cfg(feature = "steam")]
 pub use config::SteamConfig;
-pub use config::{LanConfig, ThespanConfig, TransportType, WebRtcConfig};
+#[cfg(feature = "webrtc")]
+pub use config::WebRtcConfig;
+pub use config::{LanConfig, ThespanConfig, TransportType};
 pub use transport::libp2p_internet::InternetConfig;
 pub use transport::{
     DIRECT_SESSION_MAX_BYTES, GAMEPLAY_MESSAGE_MAX_BYTES, GOSSIPSUB_MAX_TRANSMIT_SIZE,

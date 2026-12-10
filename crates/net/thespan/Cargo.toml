@@ -28,9 +28,14 @@ libp2p = { version = "0.56", default-features = false, features = [
   "tokio",
   "yamux",
 ] }
-libp2p-webrtc = { version = "0.9.0-alpha.1", features = ["tokio", "pem"] }
-rand08 = { package = "rand", version = "0.8" }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+libp2p-webrtc = { version = "0.9.0-alpha.1", features = [
+  "tokio",
+  "pem",
+], optional = true }
+rand08 = { package = "rand", version = "0.8", optional = true }
+rustls = { version = "0.23", default-features = false, features = [
+  "ring",
+], optional = true }
 
 # Hashing for GossipSub message IDs
 sha2 = "0.11"
@@ -61,6 +66,7 @@ libp2p-steam-transport = { version = "0.1.0", path = "../libp2p-steam-transport"
 default = []
 test-hooks = []
 steam = ["dep:libp2p-steam-transport"]
+webrtc = ["dep:libp2p-webrtc", "dep:rand08", "dep:rustls"]
 legacy-raw-codec = ["dep:async-trait", "libp2p/request-response"]
 # Scope application wire identifiers and topics to THESPAN_SESSION_ID.
 # With this feature off or the ID unset, identifiers are unchanged.
