@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="harbor-bevy">
+  <rect width="64" height="64" rx="14" fill="#112F48"/>
+  <path fill="#85E8EB" d="m8 42 13 5h22l13-5-8 13H16z"/>
+  <path fill="#CEBCFF" d="M11 22 31 9l8 5-20 13zm0 11 31-20 8 5-31 20zm12 5 22-14 8 5-22 14z"/>
+</svg>
