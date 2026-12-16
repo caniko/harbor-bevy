@@ -7526,6 +7526,7 @@ dependencies = [
  "libp2p",
  "parking_lot",
  "rkyv",
+ "tempfile",
  "thespan-rendezvous-proto",
  "tokio",
  "tracing",

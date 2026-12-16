@@ -33,7 +33,7 @@ pub use error::SteamTransportError;
 pub use lane::LaneConfig;
 pub use muxer::{SteamLaneMuxer, SteamMuxerError, peer_id_handshake};
 pub use protocol::{parse_steam_id, steam_multiaddr};
-pub use stream::SteamStream;
+pub use stream::{SteamSendObserver, SteamStream};
 pub use transport::{SteamTransport, SteamTransportConfig};
 
 // Re-export steamworks types used in the public API so consumers

@@ -50,12 +50,12 @@ pub async fn run_until<S>(cfg: Config, shutdown: S) -> Result<()>
 where
     S: Future<Output = ()>,
 {
-    let identity_was_missing = !cfg.key_path.exists();
-    let key = identity::load_or_create(&cfg.key_path)?;
+    let (key, origin) =
+        identity::load_or_restore_or_create(&cfg.key_path, cfg.key_restore_path.as_deref())?;
 
     let store = Arc::new(Store::new(cfg.max_registrations));
     let metrics = Arc::new(Metrics::default());
-    if identity_was_missing {
+    if origin == identity::IdentityOrigin::Generated {
         metrics.record_identity_generated();
     }
     metrics::spawn_metrics_endpoint(cfg.metrics_addr, Arc::clone(&metrics), Arc::clone(&store));

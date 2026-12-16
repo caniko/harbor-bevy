@@ -14,7 +14,7 @@ use crate::dial;
 use crate::error::SteamTransportError;
 use crate::listener;
 use crate::protocol;
-use crate::stream::SteamStream;
+use crate::stream::{SteamSendObserver, SteamStream};
 
 /// Validate a listen address. Returns `Ok(parsed_steam_id)` or `Err(MultiaddrNotSupported)`.
 pub(crate) fn validate_listen_addr(
@@ -69,6 +69,7 @@ pub struct SteamTransport {
     virtual_port: i32,
     dial_virtual_port: i32,
     local_steam_id: u64,
+    send_observer: Option<SteamSendObserver>,
 }
 
 impl SteamTransport {
@@ -81,11 +82,19 @@ impl SteamTransport {
             virtual_port: config.virtual_port,
             dial_virtual_port: dial_port,
             local_steam_id: config.local_steam_id,
+            send_observer: None,
         }
     }
 
+    /// Observe handshake and `SteamStream` writes used by Thespan/Yamux.
+    /// The observer is not carried into `SteamLaneMuxer::from_stream`.
+    pub fn with_send_observer(mut self, observer: Option<SteamSendObserver>) -> Self {
+        self.send_observer = observer;
+        self
+    }
+
     fn make_stream(&self, connection: NetConnection) -> SteamStream {
-        SteamStream::new(connection)
+        SteamStream::with_send_observer(connection, self.send_observer.clone())
     }
 }
 
@@ -164,10 +173,11 @@ impl libp2p_core::Transport for SteamTransport {
         );
 
         let rx = dial::spawn_dial(self.sockets.clone(), connection);
+        let send_observer = self.send_observer.clone();
 
         Ok(Box::pin(async move {
             match rx.await {
-                Ok(Ok(conn)) => Ok(SteamStream::new(conn)),
+                Ok(Ok(conn)) => Ok(SteamStream::with_send_observer(conn, send_observer)),
                 Ok(Err(e)) => Err(e),
                 Err(_) => Err(SteamTransportError::DialCancelled),
             }
@@ -189,14 +199,11 @@ impl libp2p_core::Transport for SteamTransport {
         let mut dead_listeners = Vec::new();
         for (&listener_id, listener) in &mut this.listeners {
             match listener.poll_recv(cx) {
-                Poll::Ready(Some(connection)) => {
+                Poll::Ready(Some((connection, remote_steam_id))) => {
                     let stream = this.make_stream(connection);
                     let local_addr = protocol::steam_multiaddr(this.local_steam_id);
-                    // We don't know the remote Steam ID from the NetConnection
-                    // directly, so use a placeholder. The Noise handshake will
-                    // establish the real PeerId.
-                    let send_back_addr = protocol::steam_multiaddr(0);
-
+                    // /memory/0 is the wildcard when Steam supplies no account identity.
+                    let send_back_addr = protocol::steam_multiaddr(remote_steam_id.unwrap_or(0));
                     return Poll::Ready(TransportEvent::Incoming {
                         listener_id,
                         upgrade: ready(Ok(stream)),
