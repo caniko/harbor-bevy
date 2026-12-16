@@ -7,11 +7,27 @@
   cfg = config.services.attestation-broker;
   inherit (lib) mkOption types;
   credential = types.strMatching "/[^\n\r]*";
+  isRuntimePath = path:
+    builtins.isString path
+    && lib.hasPrefix "/" path
+    && path != "/"
+    && !(lib.hasSuffix "/" path)
+    && !(lib.hasInfix "//" path)
+    && lib.all (segment: segment != "." && segment != "..") (lib.splitString "/" path)
+    && path != "/nix/store"
+    && !(lib.hasPrefix "/nix/store/" path)
+    && !(lib.hasSuffix "\\" path)
+    && builtins.match ".*[[:space:]].*" path == null;
+  escapedOperatorTokenPath =
+    if cfg.operatorTokenFile == null
+    then null
+    else lib.replaceStrings ["%"] ["%%"] cfg.operatorTokenFile;
   credentials = {
     token-hmac-key = cfg.tokenHmacKeyFile;
     detritus-token = cfg.detritusTokenFile;
     steam-web-api-key = cfg.steamWebApiKeyFile;
     play-integrity-service-account = cfg.playIntegrityServiceAccountFile;
+    operator-token = cfg.operatorTokenFile;
   };
 in {
   options.services.attestation-broker = {
@@ -55,6 +71,11 @@ in {
       type = credential;
       description = "Runtime credential file for the telemetry upstream token.";
     };
+    operatorTokenFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = "Runtime credential file for the deny-rule operator bearer token; null disables operator routes (503).";
+    };
     detritusUrl = mkOption {
       type = types.nonEmptyStr;
       default = "http://127.0.0.1:4317";
@@ -95,11 +116,20 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.operatorTokenFile == null || isRuntimePath cfg.operatorTokenFile;
+        message = "services.attestation-broker.operatorTokenFile must be an absolute runtime path outside /nix/store.";
+      }
+    ];
     systemd.services.attestation-broker = {
       description = "Platform attestation broker";
       after = ["network-online.target"];
       wants = ["network-online.target"];
       wantedBy = ["multi-user.target"];
+      unitConfig = lib.optionalAttrs (escapedOperatorTokenPath != null) {
+        AssertPathIsDirectory = "!${escapedOperatorTokenPath}";
+      };
       environment =
         {
           TOKEN_HMAC_KEY_FILE = "%d/token-hmac-key";
@@ -110,6 +140,9 @@ in {
         }
         // lib.optionalAttrs (cfg.playIntegrityServiceAccountFile != null) {
           PLAY_INTEGRITY_SERVICE_ACCOUNT_FILE = "%d/play-integrity-service-account";
+        }
+        // lib.optionalAttrs (escapedOperatorTokenPath != null) {
+          OPERATOR_TOKEN_FILE = "%d/operator-token";
         };
       serviceConfig = {
         ExecStart = utils.escapeSystemdExecArgs (

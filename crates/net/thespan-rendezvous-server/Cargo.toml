@@ -44,3 +44,4 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 anyhow = "1"
 parking_lot = "0.12"
+tempfile = "3"

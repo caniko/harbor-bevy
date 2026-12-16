@@ -1,7 +1,7 @@
 //! Bevy-independent trust and safety core.
 
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use rand::{Rng, RngExt};
@@ -116,7 +116,7 @@ pub fn display_name<'a>(viewer: ViewerKind, subject: SubjectName<'a>) -> Cow<'a,
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PeerIdentity(pub Vec<u8>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,7 +139,7 @@ impl ActionGates {
         }
     }
 
-    fn denied() -> Self {
+    pub fn denied() -> Self {
         Self {
             matching: false,
             invites: false,
@@ -152,32 +152,97 @@ impl ActionGates {
 
 #[derive(Clone, Debug, Default)]
 pub struct BlockList {
-    blocked: HashSet<PeerIdentity>,
+    local: BTreeSet<PeerIdentity>,
+    reviewed: BTreeMap<PeerIdentity, BTreeSet<u64>>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReviewedSnapshotError {
+    Unreviewed,
+    EmptyTarget,
+    ConflictingId(u64),
+}
+
+impl std::fmt::Display for ReviewedSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreviewed => f.write_str("deny rule is not reviewed"),
+            Self::EmptyTarget => f.write_str("deny rule target is empty"),
+            Self::ConflictingId(id) => write!(f, "deny rule {id} has conflicting targets"),
+        }
+    }
+}
+
+impl std::error::Error for ReviewedSnapshotError {}
 
 impl BlockList {
     pub fn insert(&mut self, id: PeerIdentity) {
-        self.blocked.insert(id);
+        self.local.insert(id);
     }
 
+    /// Remove a local block. Reviewed deny rules remain enforced.
     pub fn remove(&mut self, id: &PeerIdentity) -> bool {
-        self.blocked.remove(id)
+        self.local.remove(id)
     }
 
     pub fn is_blocked(&self, id: &PeerIdentity) -> bool {
-        self.blocked.contains(id)
+        self.local.contains(id) || self.reviewed.contains_key(id)
     }
 
+    /// Every currently blocked identity across local blocks and reviewed rules.
     pub fn identities(&self) -> impl Iterator<Item = &PeerIdentity> {
-        self.blocked.iter()
+        self.local
+            .iter()
+            .chain(self.reviewed.keys().filter(|id| !self.local.contains(*id)))
+    }
+
+    pub fn local_identities(&self) -> impl Iterator<Item = &PeerIdentity> {
+        self.local.iter()
+    }
+
+    pub fn reviewed_rules(&self) -> impl Iterator<Item = (&PeerIdentity, u64)> {
+        self.reviewed
+            .iter()
+            .flat_map(|(target, ids)| ids.iter().map(move |&id| (target, id)))
     }
 
     pub fn apply_reviewed(&mut self, rules: impl IntoIterator<Item = DenyRule>) {
         for rule in rules {
             if rule.is_reviewed() {
-                self.blocked.insert(rule.target);
+                self.reviewed
+                    .entry(rule.target)
+                    .or_default()
+                    .insert(rule.id);
             }
         }
+    }
+
+    /// Replace the reviewed snapshot without changing local blocks.
+    pub fn replace_reviewed(
+        &mut self,
+        rules: impl IntoIterator<Item = DenyRule>,
+    ) -> Result<bool, ReviewedSnapshotError> {
+        let mut reviewed = BTreeMap::<_, BTreeSet<_>>::new();
+        for rule in rules {
+            if !rule.is_reviewed() {
+                return Err(ReviewedSnapshotError::Unreviewed);
+            }
+            if rule.target.0.is_empty() {
+                return Err(ReviewedSnapshotError::EmptyTarget);
+            }
+            reviewed.entry(rule.target).or_default().insert(rule.id);
+        }
+        let mut ids = BTreeSet::new();
+        for &id in reviewed.values().flatten() {
+            if !ids.insert(id) {
+                return Err(ReviewedSnapshotError::ConflictingId(id));
+            }
+        }
+        if self.reviewed == reviewed {
+            return Ok(false);
+        }
+        self.reviewed = reviewed;
+        Ok(true)
     }
 
     pub fn gates(&self, id: &PeerIdentity) -> ActionGates {
@@ -329,6 +394,21 @@ fn push_len_bytes(out: &mut Vec<u8>, data: &[u8]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn unreviewed_snapshot_never_replaces_reviewed_rules() {
+        let target = PeerIdentity(vec![1]);
+        let mut list = BlockList::default();
+        list.apply_reviewed([DenyRule::reviewed(1, target.clone())]);
+        assert_eq!(
+            list.replace_reviewed([DenyRule {
+                id: 2,
+                target: PeerIdentity(vec![2]),
+                reviewed: false,
+            }]),
+            Err(ReviewedSnapshotError::Unreviewed)
+        );
+        assert_eq!(list.reviewed_rules().collect::<Vec<_>>(), [(&target, 1)]);
+    }
     #[test]
     fn report_reasons_round_trip_and_reject_unknown() {
         let reasons = [

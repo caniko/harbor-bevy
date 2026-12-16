@@ -370,27 +370,16 @@ pub async fn peer_id_handshake(
     stream: &crate::stream::SteamStream,
     local_peer_id: &libp2p_identity::PeerId,
 ) -> Result<libp2p_identity::PeerId, SteamMuxerError> {
-    // We need a mutable reference — the stream is behind Arc<Mutex<>> internally
-    // and we use its AsyncRead/AsyncWrite impls.
-    // However, SteamStream's poll_read/poll_write take Pin<&mut Self>.
-    // We'll use a scoped approach: clone the shared connection and do raw
-    // Steam message sends/receives for the handshake.
-
-    let connection = stream.shared_connection();
     let local_frame = encode_peer_id_handshake_frame(local_peer_id)?;
-
-    // Send our PeerId as a raw Steam message on lane 0 (unconfigured = default single lane)
-    {
-        let conn = connection.lock().expect("muxer lock poisoned");
-        log::debug!(
-            "Steam peer id handshake: sending v{} frame ({} bytes)",
-            PEER_ID_HANDSHAKE_VERSION,
-            local_frame.len()
-        );
-        conn.send_message(&local_frame, SendFlags::RELIABLE_NO_NAGLE)
-            .map_err(|e| SteamMuxerError::Steam(format!("handshake send failed: {e}")))?;
-    }
-
+    log::debug!(
+        "Steam peer id handshake: sending v{} frame ({} bytes)",
+        PEER_ID_HANDSHAKE_VERSION,
+        local_frame.len()
+    );
+    stream
+        .send_handshake(&local_frame)
+        .map_err(|e| SteamMuxerError::Steam(format!("handshake send failed: {e}")))?;
+    let connection = stream.shared_connection();
     let remote_bytes = tokio::time::timeout(PEER_ID_HANDSHAKE_TIMEOUT, async {
         loop {
             let msgs = {

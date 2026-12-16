@@ -85,6 +85,7 @@
         listenQuic = "/ip4/0.0.0.0/udp/4111/quic-v1";
         disableIpv6 = true;
         openFirewall = true;
+        identityKeyRestoreFile = "/run/secrets/rdv%identity.key";
       };
       services.attestation-broker = {
         enable = true;
@@ -100,6 +101,7 @@
         tokenHmacKeyFile = "/run/secrets/hmac";
         detritusTokenFile = "/run/secrets/upstream";
         playIntegrityServiceAccountFile = "/run/secrets/play";
+        operatorTokenFile = "/run/secrets/operator%token";
       };
     };
     rendezvous = fixtureOS.config.systemd.services.thespan-rendezvous;
@@ -174,6 +176,9 @@
       assert rendezvous.environment.THESPAN_RDV_EXT == "/dns4/relay.example.invalid/tcp/4110";
       assert rendezvous.environment.THESPAN_RDV_DISABLE_IPV6 == "true";
       assert rendezvous.environment.THESPAN_RDV_MAX_REGS == "50000";
+      assert rendezvous.environment.THESPAN_RDV_KEY_RESTORE == "%d/identity";
+      assert rendezvous.unitConfig.AssertPathIsDirectory == "!/run/secrets/rdv%%identity.key";
+      assert lib.elem "identity:/run/secrets/rdv%%identity.key" rendezvous.serviceConfig.LoadCredential;
       assert lib.elem 4110 fixtureOS.config.networking.firewall.allowedTCPPorts;
       assert lib.elem 4111 fixtureOS.config.networking.firewall.allowedUDPPorts;
       assert !(lib.elem 4001 fixtureOS.config.networking.firewall.allowedTCPPorts);
@@ -189,6 +194,9 @@
       assert broker.environment.PLAY_INTEGRITY_SERVICE_ACCOUNT_FILE == "%d/play-integrity-service-account";
       assert !(broker.environment ? STEAM_WEB_API_KEY_FILE);
       assert lib.elem "token-hmac-key:/run/secrets/hmac" broker.serviceConfig.LoadCredential;
+      assert broker.environment.OPERATOR_TOKEN_FILE == "%d/operator-token";
+      assert broker.unitConfig.AssertPathIsDirectory == "!/run/secrets/operator%%token";
+      assert lib.elem "operator-token:/run/secrets/operator%%token" broker.serviceConfig.LoadCredential;
         pkgs.writeText "harbor-bevy-modules-eval" "Rendezvous and attestation service contracts evaluate\n";
     };
   };

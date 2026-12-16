@@ -21,6 +21,17 @@
     in
       lib.optional (match != null) (lib.toIntBase10 (builtins.head match)))
     addrs);
+  escapedRestoreFile = lib.replaceStrings ["%"] ["%%"] cfg.identityKeyRestoreFile;
+  isRuntimePath = path:
+    builtins.isString path
+    && lib.hasPrefix "/" path
+    && path != "/"
+    && !(lib.hasSuffix "/" path)
+    && !(lib.hasInfix "//" path)
+    && lib.all (segment: segment != "." && segment != "..") (lib.splitString "/" path)
+    && !(lib.hasPrefix "/nix/store/" path)
+    && !(lib.hasSuffix "\\" path)
+    && builtins.match ".*[[:space:]].*" path == null;
 in {
   options.services.thespan-rendezvous = {
     enable = lib.mkEnableOption "the libp2p rendezvous and relay server";
@@ -36,6 +47,16 @@ in {
     keyPath =
       str "/var/lib/${cfg.stateDir}/identity.key"
       "Persistent libp2p identity key path; losing this key changes the server PeerId.";
+    identityKeyRestoreFile = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      description = ''
+        Optional runtime file path (outside `/nix/store/`) containing a backed-up
+        libp2p identity keypair. Loaded via systemd `LoadCredential` and restored
+        into `keyPath` only when `keyPath` does not already exist, so a stale
+        backup never rotates a live PeerId.
+      '';
+    };
     listenQuic = str "/ip4/0.0.0.0/udp/4001/quic-v1" "IPv4 QUIC listen multiaddress.";
     listenTcp = str "/ip4/0.0.0.0/tcp/4001" "IPv4 TCP listen multiaddress.";
     listenQuicV6 = str "/ip6/::/udp/4001/quic-v1" "IPv6 QUIC listen multiaddress.";
@@ -70,35 +91,48 @@ in {
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = cfg.identityKeyRestoreFile == null || isRuntimePath cfg.identityKeyRestoreFile;
+        message = "services.thespan-rendezvous.identityKeyRestoreFile must be an absolute runtime path outside /nix/store.";
+      }
+    ];
     systemd.services.thespan-rendezvous = {
       description = "libp2p rendezvous and relay server";
       after = ["network-online.target"];
       wants = ["network-online.target"];
       wantedBy = ["multi-user.target"];
-      serviceConfig = {
-        ExecStart = "${cfg.package}/bin/thespan-rendezvous";
-        Restart = "on-failure";
-        RestartSec = "3s";
-        DynamicUser = true;
-        StateDirectory = cfg.stateDir;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        PrivateDevices = true;
-        NoNewPrivileges = true;
-        ProtectKernelTunables = true;
-        ProtectKernelModules = true;
-        ProtectControlGroups = true;
-        RestrictNamespaces = true;
-        RestrictRealtime = true;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
-        MemoryDenyWriteExecute = true;
-        SystemCallArchitectures = "native";
-        SystemCallFilter = ["@system-service" "~@privileged @resources"];
-        MemoryMax = "256M";
-        TasksMax = 512;
+      unitConfig = lib.optionalAttrs (cfg.identityKeyRestoreFile != null) {
+        AssertPathIsDirectory = "!${escapedRestoreFile}";
       };
+      serviceConfig =
+        {
+          ExecStart = "${cfg.package}/bin/thespan-rendezvous";
+          Restart = "on-failure";
+          RestartSec = "3s";
+          DynamicUser = true;
+          StateDirectory = cfg.stateDir;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          NoNewPrivileges = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectControlGroups = true;
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          MemoryDenyWriteExecute = true;
+          SystemCallArchitectures = "native";
+          SystemCallFilter = ["@system-service" "~@privileged @resources"];
+          MemoryMax = "256M";
+          TasksMax = 512;
+        }
+        // lib.optionalAttrs (cfg.identityKeyRestoreFile != null) {
+          LoadCredential = ["identity:${escapedRestoreFile}"];
+        };
       environment =
         {
           THESPAN_RDV_KEY = cfg.keyPath;
@@ -124,6 +158,9 @@ in {
         }
         // lib.optionalAttrs (cfg.externalAddr != null) {
           THESPAN_RDV_EXT = cfg.externalAddr;
+        }
+        // lib.optionalAttrs (cfg.identityKeyRestoreFile != null) {
+          THESPAN_RDV_KEY_RESTORE = "%d/identity";
         };
     };
     networking.firewall = lib.mkIf cfg.openFirewall {

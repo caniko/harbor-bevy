@@ -3,13 +3,17 @@
 //! HTTP/1.1 broker ingress, with Detritus HTTP and OTLP gRPC upstreams.
 
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use attestation_broker::{
     AttestedGrant, Broker, BrokerConfig, BrokerError, DELETION_QUEUE_FILENAME, DELETION_TICK_SECS,
-    DeletionQueue, DiagnosticEnvelope, DiagnosticKind, FileReportSink, GooglePlayIntegrity,
-    HttpReply, SecretStore, ServiceAccount, run_deletion_tick,
+    DeletionQueue, DetritusClient, DiagnosticEnvelope, DiagnosticKind, FileReportSink,
+    GooglePlayIntegrity, HttpReply, ReviewedDenyRulesStore, SecretStore, ServiceAccount,
+    TokenVerifier, run_deletion_tick,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -58,6 +62,9 @@ struct Args {
     /// appends it; the rightmost entry of the last header line is used.
     #[arg(long)]
     client_ip_header: Option<String>,
+    /// File containing the deny-rule operator bearer token. Overrides OPERATOR_TOKEN_FILE.
+    #[arg(long)]
+    operator_token_file: Option<PathBuf>,
 }
 
 struct EnvSecrets {
@@ -364,6 +371,141 @@ type SharedDeletionQueue = Arc<Mutex<DeletionQueue>>;
 // Wait on the async side so disconnected clients cannot pile up blocking jobs.
 static DELETION_WRITER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+struct OperatorToken {
+    key: ring::hmac::Key,
+    tag: ring::hmac::Tag,
+}
+
+impl OperatorToken {
+    const PURPOSE: &[u8] = b"attestation-broker deny-rule operator";
+
+    fn read(path: &Path) -> std::io::Result<Self> {
+        let contents = std::fs::read_to_string(path)?;
+        let token = contents.trim();
+        if token.is_empty() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, Self::PURPOSE);
+        let tag = ring::hmac::sign(&key, token.as_bytes());
+        Ok(Self { key, tag })
+    }
+
+    fn verify(&self, headers: &hyper::HeaderMap) -> Result<(), BrokerError> {
+        let values = headers.get_all(hyper::header::AUTHORIZATION);
+        let mut values = values.iter();
+        let Some((scheme, bearer)) = values
+            .next()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split_once(' '))
+        else {
+            return Err(BrokerError::InvalidToken);
+        };
+        if !scheme.eq_ignore_ascii_case("bearer") || values.next().is_some() {
+            return Err(BrokerError::InvalidToken);
+        }
+        // Verify fixed-size tags in constant time without a token-length comparison.
+        ring::hmac::verify(
+            &self.key,
+            bearer.trim_start_matches(' ').as_bytes(),
+            self.tag.as_ref(),
+        )
+        .map_err(|_| BrokerError::InvalidToken)
+    }
+}
+
+struct DenyRules {
+    token_verifier: TokenVerifier,
+    operator_token: Option<OperatorToken>,
+    state: Arc<DenyRulesState>,
+}
+
+struct DenyRulesState {
+    store: Mutex<ReviewedDenyRulesStore>,
+    published: RwLock<bytes::Bytes>,
+}
+
+const APPLY_DENY_RULE: &str = "/v1/admin/deny-rules";
+const RETRACT_DENY_RULE: &str = "/v1/admin/deny-rules/retract";
+
+impl DenyRules {
+    fn new(
+        mut store: ReviewedDenyRulesStore,
+        token_verifier: TokenVerifier,
+        operator_token: Option<OperatorToken>,
+    ) -> Result<Self, BrokerError> {
+        let snapshot = serde_json::to_vec(store.snapshot()?).map_err(|_| BrokerError::Storage)?;
+        Ok(Self {
+            token_verifier,
+            operator_token,
+            state: Arc::new(DenyRulesState {
+                store: Mutex::new(store),
+                published: RwLock::new(snapshot.into()),
+            }),
+        })
+    }
+
+    fn published(&self) -> Result<bytes::Bytes, BrokerError> {
+        let snapshot = self
+            .state
+            .published
+            .read()
+            .map_err(|_| BrokerError::Storage)?;
+        Ok(snapshot.clone())
+    }
+
+    fn authorize_operator(&self, headers: &hyper::HeaderMap) -> Result<(), BrokerError> {
+        self.operator_token
+            .as_ref()
+            .ok_or(BrokerError::Unavailable(
+                "deny-rule operator token not configured",
+            ))?
+            .verify(headers)
+    }
+
+    async fn mutate(
+        &self,
+        route: &str,
+        body: serde_json::Value,
+    ) -> Result<serde_json::Value, BrokerError> {
+        let id = body
+            .get("id")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| BrokerError::Malformed("id required".into()))?;
+        let apply = route == APPLY_DENY_RULE;
+        let state = Arc::clone(&self.state);
+        tokio::task::spawn_blocking(move || {
+            let (snapshot, previous, key, changed) = {
+                let mut store = state.store.lock().map_err(|_| BrokerError::Storage)?;
+                let (key, changed) = if apply {
+                    let target = body
+                        .get("target_hex")
+                        .and_then(serde_json::Value::as_str)
+                        .ok_or_else(|| BrokerError::Malformed("target_hex required".into()))?;
+                    ("changed", store.apply(id, target)?)
+                } else {
+                    ("retracted", store.retract(id)?)
+                };
+                let snapshot = serde_json::json!(store.snapshot()?);
+                let encoded = bytes::Bytes::from(snapshot.to_string());
+                // Publish before unlocking the store so concurrent writers cannot
+                // publish an older revision after a newer one.
+                let previous = {
+                    let mut published =
+                        state.published.write().map_err(|_| BrokerError::Storage)?;
+                    std::mem::replace(&mut *published, encoded)
+                };
+                (snapshot, previous, key, changed)
+            };
+            drop(previous);
+            let mut response = snapshot;
+            response[key] = changed.into();
+            Ok(response)
+        })
+        .await
+        .map_err(|_| BrokerError::Storage)?
+    }
+}
+
 fn error_body(err: BrokerError) -> (u16, serde_json::Value) {
     (
         err.http_status(),
@@ -461,24 +603,35 @@ fn client_ip(peer: IpAddr, forwarded: Option<&str>) -> IpAddr {
         .unwrap_or(peer)
 }
 
+enum RouteBody {
+    Owned(serde_json::Value),
+    Published(bytes::Bytes),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn route(
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
     queue: SharedDeletionQueue,
+    deny_rules: &DenyRules,
+    peer: IpAddr,
     caller: IpAddr,
     method: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: &str,
     forward_permit: Option<&Arc<ForwardPermit>>,
-) -> (u16, serde_json::Value) {
+) -> (u16, RouteBody) {
     route_with_clock(
         broker,
         sink,
         queue,
+        deny_rules,
+        peer,
         caller,
         method,
         path,
+        headers,
         body,
         forward_permit,
         platform_attestation::SystemClock,
@@ -491,30 +644,79 @@ async fn route_with_clock<C: platform_attestation::InstantSource + Send + Sync +
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
     queue: SharedDeletionQueue,
+    deny_rules: &DenyRules,
+    peer: IpAddr,
     caller: IpAddr,
     method: &str,
     path: &str,
+    headers: &hyper::HeaderMap,
     body: &str,
     forward_permit: Option<&Arc<ForwardPermit>>,
     now: C,
-) -> (u16, serde_json::Value) {
+) -> (u16, RouteBody) {
+    let owned = |(status, value)| (status, RouteBody::Owned(value));
     if method == "GET" && path == "/health" {
-        return (200, serde_json::json!({"ok": true}));
+        return owned((200, serde_json::json!({"ok": true})));
     }
     if method != "POST" {
-        return (404, serde_json::json!({"error": "not found"}));
+        return owned((404, serde_json::json!({"error": "not found"})));
+    }
+    if matches!(path, APPLY_DENY_RULE | RETRACT_DENY_RULE) {
+        if !peer.to_canonical().is_loopback() || !caller.to_canonical().is_loopback() {
+            return owned((
+                403,
+                serde_json::json!({"error": "admin route requires loopback"}),
+            ));
+        }
+        if let Err(err) = deny_rules.authorize_operator(headers) {
+            return owned(error_body(err));
+        }
     }
     if path == "/v1/deletion"
         && let Err(err) = broker.lock().await.admit_deletion(caller, &now)
     {
-        return error_body(err);
+        return owned(error_body(err));
     }
     let body: serde_json::Value = match serde_json::from_str(body) {
         Ok(body) => body,
         Err(_) => {
-            return error_body(BrokerError::Malformed("body is not json".into()));
+            return owned(error_body(BrokerError::Malformed(
+                "body is not json".into(),
+            )));
         }
     };
+    if path == "/v1/deny-rules" {
+        let Some(token) = body.get("token").and_then(serde_json::Value::as_str) else {
+            return owned(error_body(BrokerError::InvalidToken));
+        };
+        if let Err(err) = deny_rules.token_verifier.authorize_deny_rules(token, &now) {
+            return owned(error_body(err));
+        }
+        return match deny_rules.published() {
+            Ok(snapshot) => (200, RouteBody::Published(snapshot)),
+            Err(err) => owned(error_body(err)),
+        };
+    }
+    if matches!(path, APPLY_DENY_RULE | RETRACT_DENY_RULE) {
+        return owned(match deny_rules.mutate(path, body).await {
+            Ok(response) => (200, response),
+            Err(err) => error_body(err),
+        });
+    }
+    owned(route_post(broker, sink, queue, caller, path, body, forward_permit, now).await)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn route_post<C: platform_attestation::InstantSource + Send + Sync + 'static>(
+    broker: SharedBroker,
+    sink: Arc<tokio::sync::Mutex<FileReportSink>>,
+    queue: SharedDeletionQueue,
+    caller: IpAddr,
+    path: &str,
+    body: serde_json::Value,
+    forward_permit: Option<&Arc<ForwardPermit>>,
+    now: C,
+) -> (u16, serde_json::Value) {
     let field = |name: &str| body.get(name).and_then(|value| value.as_str());
     match path {
         "/v1/attest/steam" => {
@@ -680,14 +882,21 @@ type Body = http_body_util::Full<bytes::Bytes>;
 
 fn json_reply(
     status: u16,
-    body: serde_json::Value,
+    body: &serde_json::Value,
+) -> Result<hyper::Response<Body>, std::convert::Infallible> {
+    json_bytes_reply(status, bytes::Bytes::from(body.to_string()))
+}
+
+fn json_bytes_reply(
+    status: u16,
+    body: bytes::Bytes,
 ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
     let status =
         http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR);
     Ok(hyper::Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Body::new(bytes::Bytes::from(body.to_string())))
+        .body(Body::new(body))
         .unwrap_or_else(|_| {
             hyper::Response::builder()
                 .status(http::StatusCode::INTERNAL_SERVER_ERROR)
@@ -698,28 +907,158 @@ fn json_reply(
         }))
 }
 
+struct Metrics {
+    responses: Mutex<std::collections::BTreeMap<u16, u64>>,
+    started: Instant,
+    // Zero until the executor first makes progress; then elapsed seconds + 1.
+    last_progress: AtomicU64,
+}
+
+impl Metrics {
+    fn new() -> Self {
+        Self {
+            responses: Mutex::default(),
+            started: Instant::now(),
+            last_progress: AtomicU64::default(),
+        }
+    }
+
+    fn record_response(&self, status: http::StatusCode) {
+        *self
+            .responses
+            .lock()
+            .expect("metrics counters lock")
+            .entry(status.as_u16())
+            .or_default() += 1;
+    }
+
+    fn record_progress(&self) {
+        self.last_progress
+            .store(self.started.elapsed().as_secs() + 1, Ordering::Relaxed);
+    }
+
+    fn run_purge_tick(
+        &self,
+        queue: &Mutex<DeletionQueue>,
+        upstream: &impl DetritusClient,
+        now: u64,
+    ) -> Result<(), BrokerError> {
+        let detritus = MeteredPurge {
+            upstream,
+            metrics: self,
+        };
+        let result = run_deletion_tick(queue, &detritus, now);
+        self.record_progress();
+        result
+    }
+
+    fn render(&self, backlog: usize, overdue: usize) -> String {
+        use std::fmt::Write as _;
+
+        let last_progress = self.last_progress.load(Ordering::Relaxed);
+        let alive = u8::from(
+            last_progress != 0
+                && (self.started.elapsed().as_secs() + 1).saturating_sub(last_progress)
+                    < 2 * DELETION_TICK_SECS,
+        );
+        let responses = self.responses.lock().expect("metrics counters lock");
+        let requests: u64 = responses.values().sum();
+        let errors: u64 = responses.range(500..600).map(|(_, count)| count).sum();
+        let mut text = format!(
+            "# TYPE attestation_broker_http_requests_total counter\n\
+             attestation_broker_http_requests_total {requests}\n\
+             # TYPE attestation_broker_http_5xx_total counter\n\
+             attestation_broker_http_5xx_total {errors}\n\
+             # TYPE attestation_broker_deletion_backlog gauge\n\
+             attestation_broker_deletion_backlog {backlog}\n\
+             # TYPE attestation_broker_deletion_sla_breaches gauge\n\
+             attestation_broker_deletion_sla_breaches {overdue}\n\
+             # TYPE attestation_broker_deletion_executor_alive gauge\n\
+             attestation_broker_deletion_executor_alive {alive}\n\
+             # TYPE attestation_broker_http_responses_total counter\n"
+        );
+        for (status, count) in responses.iter() {
+            writeln!(
+                text,
+                "attestation_broker_http_responses_total{{status=\"{status}\"}} {count}"
+            )
+            .expect("writing to a String is infallible");
+        }
+        text
+    }
+
+    fn reply(
+        &self,
+        queue: &Mutex<DeletionQueue>,
+    ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
+        let now = platform_attestation::SystemClock.now_secs();
+        let (backlog, overdue) = match queue.lock() {
+            Ok(queue) => queue
+                .records()
+                .values()
+                .filter(|record| record.done_at.is_none())
+                .fold((0, 0), |(backlog, overdue), record| {
+                    (backlog + 1, overdue + usize::from(now > record.deadline))
+                }),
+            Err(_) => {
+                return json_reply(
+                    500,
+                    &serde_json::json!({"error": "deletion queue unavailable"}),
+                );
+            }
+        };
+        let mut response = hyper::Response::new(Body::new(self.render(backlog, overdue).into()));
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        );
+        Ok(response)
+    }
+}
+
+struct MeteredPurge<'a, D> {
+    upstream: &'a D,
+    metrics: &'a Metrics,
+}
+
+impl<D: DetritusClient> DetritusClient for MeteredPurge<'_, D> {
+    fn forward(&self, envelope: DiagnosticEnvelope) -> Result<(), BrokerError> {
+        self.upstream.forward(envelope)
+    }
+
+    fn purge(&self, handle: uuid::Uuid) -> Result<(), BrokerError> {
+        let result = self.upstream.purge(handle);
+        self.metrics.record_progress();
+        result
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     req: hyper::Request<impl hyper::body::Body<Data = bytes::Bytes>>,
     broker: SharedBroker,
     sink: Arc<tokio::sync::Mutex<FileReportSink>>,
     queue: SharedDeletionQueue,
+    deny_rules: Arc<DenyRules>,
     forward_slots: Arc<ForwardSlots>,
     peer: SocketAddr,
     client_ip_header: Option<Arc<str>>,
+    metrics: &Metrics,
 ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
     use http_body_util::BodyExt;
-    let method = req.method().as_str().to_string();
-    let path = req.uri().path().to_string();
+    let (parts, body) = req.into_parts();
+    let method = parts.method.as_str();
+    let path = parts.uri.path();
     // The last header line: a proxy that adds its own line puts it last.
     let forwarded = client_ip_header
         .as_deref()
-        .and_then(|name| req.headers().get_all(name).iter().next_back())
+        .and_then(|name| parts.headers.get_all(name).iter().next_back())
         .and_then(|value| value.to_str().ok());
     let caller = client_ip(peer.ip(), forwarded);
     let forward_permit = if method == "POST" && path == "/v1/diagnostics/forward" {
         match forward_slots.try_acquire(caller) {
             Some(permit) => Some(Arc::new(permit)),
-            None => return json_reply(503, serde_json::json!({"error": "diagnostics busy"})),
+            None => return json_reply(503, &serde_json::json!({"error": "diagnostics busy"})),
         }
     } else {
         None
@@ -730,34 +1069,43 @@ async fn serve(
         MAX_BODY_BYTES
     };
     let mut body_bytes = Vec::new();
-    let mut body = std::pin::pin!(req.into_body());
+    let mut body = std::pin::pin!(body);
     while let Some(frame) = body.frame().await {
         let Ok(frame) = frame else {
-            return json_reply(400, serde_json::json!({"error": "body unreadable"}));
+            return json_reply(400, &serde_json::json!({"error": "body unreadable"}));
         };
         if let Some(data) = frame.data_ref() {
             // Reject oversized bodies instead of truncating them.
             if body_bytes.len() + data.len() > body_limit {
-                return json_reply(413, serde_json::json!({"error": "body too large"}));
+                return json_reply(413, &serde_json::json!({"error": "body too large"}));
             }
             body_bytes.extend_from_slice(data);
         }
     }
+    if method == "GET" && path == "/metrics" {
+        return metrics.reply(&queue);
+    }
     let Ok(text) = std::str::from_utf8(&body_bytes) else {
-        return json_reply(400, serde_json::json!({"error": "body is not UTF-8"}));
+        return json_reply(400, &serde_json::json!({"error": "body is not UTF-8"}));
     };
     let (status, value) = route(
         broker,
         sink,
         queue,
+        &deny_rules,
+        peer.ip(),
         caller,
-        &method,
-        &path,
+        method,
+        path,
+        &parts.headers,
         text,
         forward_permit.as_ref(),
     )
     .await;
-    json_reply(status, value)
+    match value {
+        RouteBody::Owned(value) => json_reply(status, &value),
+        RouteBody::Published(bytes) => json_bytes_reply(status, bytes),
+    }
 }
 
 fn open_state(data_dir: &std::path::Path) -> Result<(DeletionQueue, FileReportSink), String> {
@@ -774,6 +1122,20 @@ fn open_state(data_dir: &std::path::Path) -> Result<(DeletionQueue, FileReportSi
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    let operator_token_path = args
+        .operator_token_file
+        .or_else(|| std::env::var_os("OPERATOR_TOKEN_FILE").map(PathBuf::from));
+    let operator_token = match operator_token_path
+        .as_deref()
+        .map(OperatorToken::read)
+        .transpose()
+    {
+        Ok(token) => token,
+        Err(_) => {
+            eprintln!("refusing to serve: operator token file unreadable or empty");
+            return ExitCode::from(2);
+        }
+    };
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(std::io::stderr)
@@ -880,7 +1242,18 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let data_dir = std::path::PathBuf::from(&args.data_dir);
+    let data_dir = PathBuf::from(&args.data_dir);
+    let token_verifier = broker.lock().await.token_verifier();
+    let deny_rules = match ReviewedDenyRulesStore::open(data_dir.join("reviewed_deny_rules.json"))
+        .and_then(|store| {
+            DenyRules::new(store, token_verifier, operator_token).map_err(std::io::Error::other)
+        }) {
+        Ok(deny_rules) => Arc::new(deny_rules),
+        Err(err) => {
+            eprintln!("refusing to serve: reviewed deny-rule store unreadable: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let (mut queue, sink) = match open_state(&data_dir) {
         Ok(state) => state,
         Err(err) => {
@@ -911,6 +1284,8 @@ async fn main() -> ExitCode {
     });
     let executor_queue = queue.clone();
     let executor_detritus = broker.lock().await.detritus_client();
+    let metrics = Arc::new(Metrics::new());
+    let executor_metrics = metrics.clone();
     let mut executor = tokio::spawn(async move {
         let mut interval =
             tokio::time::interval(std::time::Duration::from_secs(DELETION_TICK_SECS));
@@ -918,7 +1293,7 @@ async fn main() -> ExitCode {
         loop {
             interval.tick().await;
             let result = tokio::task::block_in_place(|| {
-                run_deletion_tick(
+                executor_metrics.run_purge_tick(
                     &executor_queue,
                     &*executor_detritus,
                     platform_attestation::SystemClock.now_secs(),
@@ -950,29 +1325,39 @@ async fn main() -> ExitCode {
         };
         let io = hyper_util::rt::TokioIo::new(stream);
         let service = hyper::service::service_fn({
-            let (broker, sink, queue, forward_slots) = (
+            let (broker, sink, queue, deny_rules, forward_slots) = (
                 broker.clone(),
                 sink.clone(),
                 queue.clone(),
+                deny_rules.clone(),
                 forward_slots.clone(),
             );
             let header = client_ip_header.clone();
+            let metrics = metrics.clone();
             move |req| {
-                let (broker, sink, queue, forward_slots) = (
+                let (broker, sink, queue, deny_rules, forward_slots) = (
                     broker.clone(),
                     sink.clone(),
                     queue.clone(),
+                    deny_rules.clone(),
                     forward_slots.clone(),
                 );
-                serve(
-                    req,
-                    broker,
-                    sink,
-                    queue,
-                    forward_slots,
-                    peer,
-                    header.clone(),
-                )
+                let (header, metrics) = (header.clone(), metrics.clone());
+                async move {
+                    serve(
+                        req,
+                        broker,
+                        sink,
+                        queue,
+                        deny_rules,
+                        forward_slots,
+                        peer,
+                        header,
+                        &metrics,
+                    )
+                    .await
+                    .inspect(|response| metrics.record_response(response.status()))
+                }
             }
         });
         tokio::spawn(async move {
@@ -1059,6 +1444,8 @@ mod tests {
         broker: SharedBroker,
         sink: Arc<tokio::sync::Mutex<FileReportSink>>,
         queue: SharedDeletionQueue,
+        deny_rules: Arc<DenyRules>,
+        metrics: Arc<Metrics>,
         _dir: tempfile::TempDir,
     }
 
@@ -1084,6 +1471,15 @@ mod tests {
                 detritus_bearer: Some(detritus.bearer.clone()),
             };
             let broker = Broker::new(config(url), &secrets, None, detritus).unwrap();
+            let deny_rules = Arc::new(
+                DenyRules::new(
+                    ReviewedDenyRulesStore::open(dir.path().join("reviewed_deny_rules.json"))
+                        .unwrap(),
+                    broker.token_verifier(),
+                    None,
+                )
+                .unwrap(),
+            );
             Self {
                 broker: Arc::new(tokio::sync::Mutex::new(broker)),
                 sink: Arc::new(tokio::sync::Mutex::new(
@@ -1092,22 +1488,33 @@ mod tests {
                 queue: Arc::new(Mutex::new(
                     DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap(),
                 )),
+                deny_rules,
+                metrics: Arc::new(Metrics::new()),
                 _dir: dir,
             }
         }
 
         async fn post(&self, path: &str, caller: &str, body: &Value) -> (u16, Value) {
-            route(
+            let headers = hyper::HeaderMap::new();
+            let (status, body) = route(
                 self.broker.clone(),
                 self.sink.clone(),
                 self.queue.clone(),
+                &self.deny_rules,
+                ip(caller),
                 ip(caller),
                 "POST",
                 path,
+                &headers,
                 &body.to_string(),
                 None,
             )
-            .await
+            .await;
+            let value = match body {
+                RouteBody::Owned(value) => value,
+                RouteBody::Published(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            (status, value)
         }
 
         async fn post_at(&self, path: &str, caller: &str, body: &Value, now: u64) -> (u16, Value) {
@@ -1118,18 +1525,27 @@ mod tests {
                     self.0
                 }
             }
-            route_with_clock(
+            let headers = hyper::HeaderMap::new();
+            let (status, body) = route_with_clock(
                 self.broker.clone(),
                 self.sink.clone(),
                 self.queue.clone(),
+                &self.deny_rules,
+                ip(caller),
                 ip(caller),
                 "POST",
                 path,
+                &headers,
                 &body.to_string(),
                 None,
                 FixedClock(now),
             )
-            .await
+            .await;
+            let value = match body {
+                RouteBody::Owned(value) => value,
+                RouteBody::Published(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            };
+            (status, value)
         }
     }
 
@@ -1379,9 +1795,11 @@ mod tests {
                 routes.broker.clone(),
                 routes.sink.clone(),
                 routes.queue.clone(),
+                routes.deny_rules.clone(),
                 forward_slots.clone(),
                 peer,
                 None,
+                &routes.metrics,
             )
         };
         {
@@ -1453,9 +1871,11 @@ dump
             routes.broker.clone(),
             routes.sink.clone(),
             routes.queue.clone(),
+            routes.deny_rules.clone(),
             forward_slots.clone(),
             slow_peer,
             None,
+            &routes.metrics,
         ));
         poll_fn(|cx| {
             assert!(slow.as_mut().poll(cx).is_pending());
@@ -1478,9 +1898,11 @@ dump
                 routes.broker.clone(),
                 routes.sink.clone(),
                 routes.queue.clone(),
+                routes.deny_rules.clone(),
                 forward_slots.clone(),
                 peer.parse().unwrap(),
                 None,
+                &routes.metrics,
             )
         };
         assert_eq!(send("[2001:db8:1::2]:1001").await.unwrap().status(), 503);
@@ -1642,8 +2064,16 @@ dump
                 entered: entered_tx,
                 release: Mutex::new(release_rx),
             });
-        let broker: SharedBroker = Arc::new(tokio::sync::Mutex::new(broker));
         let dir = tempfile::tempdir().unwrap();
+        let deny_rules = Arc::new(
+            DenyRules::new(
+                ReviewedDenyRulesStore::open(dir.path().join("reviewed_deny_rules.json")).unwrap(),
+                broker.token_verifier(),
+                None,
+            )
+            .unwrap(),
+        );
+        let broker: SharedBroker = Arc::new(tokio::sync::Mutex::new(broker));
         let sink = Arc::new(tokio::sync::Mutex::new(
             FileReportSink::open(dir.path().join("reports.json")).expect("empty sink"),
         ));
@@ -1651,19 +2081,33 @@ dump
             DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).expect("empty queue"),
         ));
         let call = |path: &'static str, body: String| {
-            let (broker, sink, queue) = (broker.clone(), sink.clone(), queue.clone());
+            let (broker, sink, queue, deny_rules) = (
+                broker.clone(),
+                sink.clone(),
+                queue.clone(),
+                deny_rules.clone(),
+            );
             async move {
-                route(
+                let headers = hyper::HeaderMap::new();
+                let (status, value) = route(
                     broker,
                     sink,
                     queue,
+                    &deny_rules,
+                    ip("198.51.100.7"),
                     ip("198.51.100.7"),
                     "POST",
                     path,
+                    &headers,
                     &body,
                     None,
                 )
-                .await
+                .await;
+                let value = match value {
+                    RouteBody::Owned(value) => value,
+                    RouteBody::Published(bytes) => serde_json::from_slice(&bytes).unwrap(),
+                };
+                (status, value)
             }
         };
 
@@ -1688,5 +2132,60 @@ dump
         release_tx.send(()).expect("release decode");
         let (status, _) = attest.await.expect("attest task");
         assert_eq!(status, 502);
+    }
+
+    #[test]
+    fn purge_attempt_refreshes_executor_gauge_before_batch_completes() {
+        const ALIVE: &str = "attestation_broker_deletion_executor_alive 1";
+        const STALE: &str = "attestation_broker_deletion_executor_alive 0";
+
+        struct Upstream<'a>(&'a Metrics);
+        impl DetritusClient for Upstream<'_> {
+            fn forward(&self, _: DiagnosticEnvelope) -> Result<(), BrokerError> {
+                unreachable!("deletion executor cannot forward diagnostics")
+            }
+
+            fn purge(&self, handle: uuid::Uuid) -> Result<(), BrokerError> {
+                if handle.as_u128() == 1 {
+                    assert!(self.0.render(2, 0).lines().any(|line| line == STALE));
+                    return Err(BrokerError::Upstream("fixture purge failure".into()));
+                }
+                assert!(self.0.render(2, 0).lines().any(|line| line == ALIVE));
+                Ok(())
+            }
+        }
+
+        let metrics = Metrics {
+            started: Instant::now() - std::time::Duration::from_secs(2 * DELETION_TICK_SECS),
+            last_progress: AtomicU64::new(1),
+            ..Metrics::new()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut records = serde_json::Map::new();
+        for id in [1_u128, 2] {
+            let handle = uuid::Uuid::from_u128(id);
+            records.insert(
+                handle.to_string(),
+                json!(attestation_broker::DeletionRecord {
+                    handle,
+                    requested_at: 100,
+                    received_at: 100,
+                    deadline: 200,
+                    done_at: None,
+                    attempts: 0,
+                    next_attempt: 100,
+                }),
+            );
+        }
+        std::fs::write(
+            dir.path().join(DELETION_QUEUE_FILENAME),
+            serde_json::to_vec(&records).unwrap(),
+        )
+        .unwrap();
+        let queue =
+            Mutex::new(DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap());
+        let upstream = Upstream(&metrics);
+        metrics.run_purge_tick(&queue, &upstream, 150).unwrap();
+        assert!(metrics.render(1, 0).lines().any(|line| line == ALIVE));
     }
 }

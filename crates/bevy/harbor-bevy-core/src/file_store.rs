@@ -149,6 +149,41 @@ impl FileStore {
         }
     }
 
+    /// On Unix, sync the store directory for power-loss ordering of directory
+    /// entries. No-op for a disabled store or on non-Unix platforms.
+    pub fn sync_dir(&self) -> Result<(), FileStoreError> {
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            open_sync_directory(dir)?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Remove a stored value and, on Unix, sync the store directory so the
+    /// unlink is durably ordered before returning. Missing keys and disabled
+    /// stores are no-ops.
+    pub fn remove_durable(&self, key: &str) -> Result<(), FileStoreError> {
+        let Some(path) = self.key_path(key)? else {
+            return Ok(());
+        };
+        let existed = match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        #[cfg(unix)]
+        if let Some(dir) = self.root_dir() {
+            match open_sync_directory(dir) {
+                Ok(file) => file.sync_all()?,
+                Err(error) if !existed && error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = existed;
+        Ok(())
+    }
+
     fn read_path(&self, key: &str) -> Result<PathBuf, FileStoreError> {
         self.key_path(key)?
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "file store is disabled").into())

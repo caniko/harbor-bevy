@@ -30,6 +30,7 @@ use platform_attestation::{
 use sha2::Sha256;
 
 mod deletion;
+mod deny_rules;
 mod diagnostic;
 pub mod install;
 pub mod play;
@@ -38,9 +39,11 @@ pub use deletion::{
     AuthorizedDeletion, DELETION_QUEUE_FILENAME, DELETION_TICK_SECS, DeletionQueue, DeletionRecord,
     MAX_DELETION_RECORDS, run_deletion_tick,
 };
+pub use deny_rules::{
+    MAX_REVIEWED_DENY_RULES, ReviewedDenyRule, ReviewedDenyRulesSnapshot, ReviewedDenyRulesStore,
+};
 pub use diagnostic::{DiagnosticEnvelope, DiagnosticKind, PendingDiagnostic};
 pub use play::{GooglePlayIntegrity, HttpPost, HttpReply, PlayIntegrityApi, ServiceAccount};
-
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default token lifetime (15 minutes).
@@ -531,6 +534,7 @@ pub enum BrokerError {
     /// Durable store failed: the operation was NOT accepted. Fixed string —
     /// never paths or io details.
     Storage,
+    DenyRuleConflict,
 }
 
 impl fmt::Display for BrokerError {
@@ -545,6 +549,7 @@ impl fmt::Display for BrokerError {
             Self::Unavailable(what) => write!(f, "unavailable: {what}"),
             Self::RateLimited => f.write_str("too many requests from this address"),
             Self::Storage => f.write_str("durable store unavailable, retry later"),
+            Self::DenyRuleConflict => f.write_str("deny rule ID already has a different target"),
             Self::InvalidToken => f.write_str("token is invalid or expired"),
             Self::MissingScope(scope) => write!(f, "token lacks {} scope", scope.name()),
             Self::BadReport => f.write_str("report signature is invalid"),
@@ -570,7 +575,7 @@ impl BrokerError {
             | Self::Untrusted
             | Self::MissingScope(_)
             | Self::InvalidSignature => 403,
-            Self::Replayed => 409,
+            Self::Replayed | Self::DenyRuleConflict => 409,
             Self::Gone => 410,
             Self::RateLimited => 429,
             Self::Upstream(_) => 502,
@@ -643,7 +648,7 @@ impl PendingPlay {
 
 pub struct Broker<W, D> {
     config: BrokerConfig,
-    hmac_key: Vec<u8>,
+    token_verifier: TokenVerifier,
     detritus_bearer: String,
     /// `None`: no service account, `/v1/attest/play` is disabled (503).
     /// Shared so the Google round trip can run without the broker lock.
@@ -713,7 +718,9 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         }
         Ok(Self {
             config,
-            hmac_key,
+            token_verifier: TokenVerifier {
+                hmac_key: hmac_key.into(),
+            },
             detritus_bearer,
             play: None,
             play_nonces: IssuedNonces::default(),
@@ -739,6 +746,10 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         self.detritus.clone()
     }
 
+    pub fn token_verifier(&self) -> TokenVerifier {
+        self.token_verifier.clone()
+    }
+
     fn mint(
         &self,
         sub: &str,
@@ -756,7 +767,7 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
             "scopes": scopes.iter().map(|scope| scope.name()).collect::<Vec<_>>(),
         });
         let payload = URL_SAFE_NO_PAD.encode(body.to_string());
-        let mut mac = Hmac::<Sha256>::new_from_slice(&self.hmac_key)
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.token_verifier.hmac_key)
             .expect("hmac key non-empty checked at construction");
         mac.update(payload.as_bytes());
         let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
@@ -764,6 +775,22 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
     }
 
     pub fn verify_token(
+        &self,
+        token: &str,
+        clock: &impl InstantSource,
+    ) -> Result<ScopedToken, BrokerError> {
+        self.token_verifier.verify_token(token, clock)
+    }
+}
+
+/// Shared token verification state, independent of attestation and upstream I/O.
+#[derive(Clone)]
+pub struct TokenVerifier {
+    hmac_key: Arc<[u8]>,
+}
+
+impl TokenVerifier {
+    fn verify_token(
         &self,
         token: &str,
         clock: &impl InstantSource,
@@ -829,6 +856,29 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         })
     }
 
+    fn require_scope(
+        &self,
+        token: &str,
+        scope: Scope,
+        clock: &impl InstantSource,
+    ) -> Result<ScopedToken, BrokerError> {
+        let scoped = self.verify_token(token, clock)?;
+        if !scoped.scopes.contains(&scope) {
+            return Err(BrokerError::MissingScope(scope));
+        }
+        Ok(scoped)
+    }
+
+    pub fn authorize_deny_rules(
+        &self,
+        token: &str,
+        clock: &impl InstantSource,
+    ) -> Result<(), BrokerError> {
+        self.require_scope(token, Scope::Report, clock).map(|_| ())
+    }
+}
+
+impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
     fn scopes_for(protection: ProtectionClass) -> Vec<Scope> {
         let mut scopes = vec![Scope::Report, Scope::Delete];
         if protection == ProtectionClass::VerifiedAdult {
@@ -964,19 +1014,6 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         Ok(self.grant(assertion, clock.now_secs()))
     }
 
-    fn require_scope(
-        &self,
-        token: &str,
-        scope: Scope,
-        clock: &impl InstantSource,
-    ) -> Result<ScopedToken, BrokerError> {
-        let scoped = self.verify_token(token, clock)?;
-        if !scoped.scopes.contains(&scope) {
-            return Err(BrokerError::MissingScope(scope));
-        }
-        Ok(scoped)
-    }
-
     /// Accept a signed safety report. No count-based sanctions: storage only.
     /// The report is stored bound to the authenticated token subject so
     /// operator review can tell verified identity from client-asserted fields.
@@ -987,7 +1024,9 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         sink: &mut impl ReportSink,
         clock: &impl InstantSource,
     ) -> Result<(), BrokerError> {
-        let scoped = self.require_scope(token, Scope::Report, clock)?;
+        let scoped = self
+            .token_verifier
+            .require_scope(token, Scope::Report, clock)?;
         trust_safety::verify_report(report).map_err(|_| BrokerError::BadReport)?;
         sink.store(&scoped.sub, report)
             .map_err(|_| BrokerError::Storage)?;
@@ -1028,7 +1067,9 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         caller: IpAddr,
         clock: &impl InstantSource,
     ) -> Result<AuthorizedDeletion, BrokerError> {
-        let scoped = self.require_scope(token, Scope::Delete, clock)?;
+        let scoped = self
+            .token_verifier
+            .require_scope(token, Scope::Delete, clock)?;
         ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, request.install_pub)
             .verify(
                 &request.canonical_bytes(&self.config.diagnostics_namespace),
@@ -1063,7 +1104,9 @@ impl<W: SteamWebApi, D: DetritusClient> Broker<W, D> {
         kind: DiagnosticKind<'a>,
         clock: &impl InstantSource,
     ) -> Result<PendingDiagnostic<'a, D>, BrokerError> {
-        let scoped = self.require_scope(token, Scope::Diagnostics, clock)?;
+        let scoped = self
+            .token_verifier
+            .require_scope(token, Scope::Diagnostics, clock)?;
         let profile = match scoped.protection {
             ProtectionClass::VerifiedAdult => diagnostics_policy::ProfileKind::Adult,
             _ => diagnostics_policy::ProfileKind::Child,

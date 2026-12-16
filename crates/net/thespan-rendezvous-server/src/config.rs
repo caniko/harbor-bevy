@@ -47,6 +47,11 @@ pub struct Config {
     )]
     pub key_path: PathBuf,
 
+    /// Optional backup ed25519 keypair file restored into `key_path` only when
+    /// `key_path` does not already exist (never overwrites a live PeerId).
+    #[arg(long, env = "THESPAN_RDV_KEY_RESTORE")]
+    pub key_restore_path: Option<PathBuf>,
+
     /// Maximum live registrations (across all namespaces).
     /// Sized to fit comfortably in <100MB RSS.
     #[arg(long, env = "THESPAN_RDV_MAX_REGS", default_value_t = 50_000)]

@@ -8,12 +8,15 @@ use tokio::sync::mpsc;
 const LISTENER_SHUTDOWN_POLL: Duration = Duration::from_millis(16);
 
 pub(crate) struct SteamListener {
-    connections: mpsc::UnboundedReceiver<NetConnection>,
+    connections: mpsc::UnboundedReceiver<(NetConnection, Option<u64>)>,
     shutdown: std::sync::mpsc::Sender<()>,
 }
 
 impl SteamListener {
-    pub(crate) fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<NetConnection>> {
+    pub(crate) fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<(NetConnection, Option<u64>)>> {
         Pin::new(&mut self.connections).poll_recv(cx)
     }
 
@@ -51,8 +54,9 @@ pub(crate) fn spawn_listener_bridge(
                             }
                         }
                         ListenSocketEvent::Connected(connected) => {
+                            let remote_steam_id = connected.remote().steam_id().map(|id| id.raw());
                             let connection = connected.take_connection();
-                            if tx.send(connection).is_err() {
+                            if tx.send((connection, remote_steam_id)).is_err() {
                                 log::debug!("Listener receiver dropped, exiting bridge");
                                 return false;
                             }

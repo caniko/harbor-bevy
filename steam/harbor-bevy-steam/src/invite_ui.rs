@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use bevy::{
-    ecs::system::SystemParam,
+    ecs::system::{StaticSystemParam, SystemParam},
     prelude::*,
     text::{FontSize, FontSource},
     ui::InteractionDisabled,
@@ -22,21 +22,59 @@ pub struct ExternalInviteConfig {
 #[derive(Resource, Default)]
 pub struct ExternalInviteFont(pub Handle<Font>);
 
+/// Policy read directly from the host app when an invite action runs.
+pub trait ExternalInvitePresentation {
+    fn allows_invites(&self) -> bool {
+        true
+    }
+
+    fn allows_friend(&self, _friend_id: &ExternalFriendId) -> bool {
+        true
+    }
+
+    /// Return an alias generator when identities must be masked. It never
+    /// receives the provider's raw name.
+    fn aliaser(&mut self) -> Option<impl FnMut(&ExternalFriendId) -> String> {
+        None::<fn(&ExternalFriendId) -> String>
+    }
+}
+
+impl ExternalInvitePresentation for () {}
+
 /// The application supplies Bevy's UI render, picking, and widget plugins.
 pub struct ExternalInviteUiPlugin;
 
 impl Plugin for ExternalInviteUiPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ExternalInviteUiState>()
-            .init_resource::<ExternalInviteConfig>()
-            .init_resource::<ExternalInviteFont>()
-            .init_resource::<ExternalInviteFriends>()
-            .add_message::<ExternalInviteSent>()
-            .add_message::<ExternalInviteFailed>()
-            .add_presentation_observer(open_invite_friends_ui)
-            .add_presentation_observer(close_invite_friends_ui)
-            .add_presentation_observer(handle_invite_ui_buttons);
+        install_invite_ui::<()>(app);
     }
+}
+
+impl ExternalInviteUiPlugin {
+    /// Use a host-supplied policy instead of the default pass-through plugin.
+    pub fn with_presentation<P>() -> impl Plugin
+    where
+        P: SystemParam + 'static,
+        for<'w, 's> P::Item<'w, 's>: ExternalInvitePresentation,
+    {
+        install_invite_ui::<P>
+    }
+}
+
+fn install_invite_ui<P>(app: &mut App)
+where
+    P: SystemParam + 'static,
+    for<'w, 's> P::Item<'w, 's>: ExternalInvitePresentation,
+{
+    app.init_resource::<ExternalInviteUiState>()
+        .init_resource::<ExternalInviteConfig>()
+        .init_resource::<ExternalInviteFont>()
+        .init_resource::<ExternalInviteFriends>()
+        .add_message::<ExternalInviteSent>()
+        .add_message::<ExternalInviteFailed>()
+        .add_presentation_observer(open_invite_friends_ui::<P>)
+        .add_presentation_observer(close_invite_friends_ui)
+        .add_presentation_observer(handle_invite_ui_buttons::<P>);
 }
 
 #[cfg(test)]
@@ -196,6 +234,102 @@ mod tests {
         }
         assert!(!valid_connect_string("example-game://session/123", ""));
     }
+
+    #[test]
+    fn restricted_picker_masks_identities_and_filters_disallowed_friends() {
+        #[derive(Resource)]
+        struct Policy {
+            allow_invites: bool,
+            blocked: HashSet<ExternalFriendId>,
+            mask: bool,
+        }
+
+        #[derive(SystemParam)]
+        struct PolicyParam<'w>(Res<'w, Policy>);
+
+        impl ExternalInvitePresentation for PolicyParam<'_> {
+            fn allows_invites(&self) -> bool {
+                self.0.allow_invites
+            }
+
+            fn allows_friend(&self, friend_id: &ExternalFriendId) -> bool {
+                !self.0.blocked.contains(friend_id)
+            }
+
+            fn aliaser(&mut self) -> Option<impl FnMut(&ExternalFriendId) -> String> {
+                self.0
+                    .mask
+                    .then_some(|id: &ExternalFriendId| format!("Alias-{}", id.value))
+            }
+        }
+
+        let allowed_id = ExternalFriendId::steam(76561198000000001);
+        let blocked_id = ExternalFriendId::steam(76561198000000002);
+        let mut app = App::new();
+        app.insert_resource(Policy {
+            allow_invites: false,
+            blocked: HashSet::from([blocked_id.clone()]),
+            mask: true,
+        })
+        .insert_resource(ExternalInviteConfig {
+            connect_scheme: "example-game".into(),
+        })
+        .insert_resource(ExternalInviteFriends {
+            friends: vec![
+                ExternalInviteFriend {
+                    id: allowed_id.clone(),
+                    name: "RawPersonaA".into(),
+                    state: "Online".into(),
+                },
+                ExternalInviteFriend {
+                    id: blocked_id.clone(),
+                    name: "RawPersonaB".into(),
+                    state: "Online".into(),
+                },
+            ],
+        })
+        .add_plugins(ExternalInviteUiPlugin::with_presentation::<PolicyParam>());
+
+        let open = OpenInviteFriendsUi {
+            mode: ExternalInviteMode::ConnectString {
+                connect: "example-game://session/42".into(),
+            },
+            title: None,
+        };
+        trigger(&mut app, open.clone());
+        assert_eq!(roots(&mut app), 0);
+
+        app.world_mut().resource_mut::<Policy>().allow_invites = true;
+        trigger(&mut app, open);
+        assert_eq!(roots(&mut app), 1);
+        let world = app.world_mut();
+        let texts: Vec<String> = world
+            .query::<&Text>()
+            .iter(world)
+            .map(|t| t.0.clone())
+            .collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "[ ] Alias-76561198000000001 — Online"),
+            "expected masked label without Steam ID, got {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("RawPersona") || t.contains("Steam:")),
+            "raw persona or Steam ID leaked into masked picker: {texts:?}"
+        );
+
+        // Revoking permission while open closes the picker on interaction.
+        let friend_btn = button(
+            &mut app,
+            |a| matches!(a, Action::Friend(id, _) if *id == allowed_id),
+        );
+        app.world_mut().resource_mut::<Policy>().allow_invites = false;
+        trigger(&mut app, Activate { entity: friend_btn });
+        assert_eq!(roots(&mut app), 0);
+    }
 }
 
 #[derive(Event, Debug, Clone)]
@@ -232,6 +366,12 @@ impl ExternalFriendId {
             provider: ExternalFriendsProvider::Synthetic,
             value: id.into(),
         }
+    }
+
+    pub fn steam_id(&self) -> Option<u64> {
+        (self.provider == ExternalFriendsProvider::Steam)
+            .then(|| self.value.parse::<u64>().ok())
+            .flatten()
     }
 }
 
@@ -291,6 +431,7 @@ pub struct ExternalInviteUiState {
     pub active_transport: InviteTransport,
     pub selected: HashSet<ExternalFriendId>,
     pub title: String,
+    masks_identity: bool,
 }
 
 impl ExternalInviteUiState {
@@ -322,22 +463,39 @@ struct InvitePresence<'w> {
 }
 
 impl InvitePresence<'_> {
-    fn refresh(&self, friends: &mut ExternalInviteFriends) {
+    fn refresh(
+        &self,
+        friends: &mut ExternalInviteFriends,
+        #[allow(unused_mut)] mut aliaser: Option<impl FnMut(&ExternalFriendId) -> String>,
+    ) -> bool {
+        let masks_identity = aliaser.is_some();
         #[cfg(all(feature = "steam", not(any(target_os = "android", target_os = "ios"))))]
         if self.steam.is_available() {
             friends.friends = self
                 .steam
                 .friend_summaries()
                 .into_iter()
-                .map(|friend| ExternalInviteFriend {
-                    id: ExternalFriendId::steam(friend.id),
-                    name: friend.name,
-                    state: friend.state,
+                .map(|friend| {
+                    let id = ExternalFriendId::steam(friend.id);
+                    let name = match &mut aliaser {
+                        Some(alias) => alias(&id),
+                        None => friend.name,
+                    };
+                    ExternalInviteFriend {
+                        id,
+                        name,
+                        state: friend.state,
+                    }
                 })
                 .collect();
+            return masks_identity;
         }
-        #[cfg(not(all(feature = "steam", not(any(target_os = "android", target_os = "ios")))))]
-        let _ = friends;
+        if let Some(mut alias) = aliaser {
+            for friend in &mut friends.friends {
+                friend.name = alias(&friend.id);
+            }
+        }
+        masks_identity
     }
 
     fn invite(&self, friend: &ExternalFriendId, connect: &str) -> Result<(), String> {
@@ -377,7 +535,7 @@ impl InvitePresence<'_> {
     }
 }
 
-fn open_invite_friends_ui(
+fn open_invite_friends_ui<P>(
     event: On<OpenInviteFriendsUi>,
     mut commands: Commands,
     presence: InvitePresence,
@@ -385,7 +543,15 @@ fn open_invite_friends_ui(
     mut friends: ResMut<ExternalInviteFriends>,
     roots: Query<Entity, With<ExternalInviteRoot>>,
     font: Res<ExternalInviteFont>,
-) {
+    mut presentation: StaticSystemParam<P>,
+) where
+    P: SystemParam + 'static,
+    for<'w, 's> P::Item<'w, 's>: ExternalInvitePresentation,
+{
+    if !presentation.allows_invites() {
+        return;
+    }
+    let masks_identity = presence.refresh(&mut friends, presentation.aliaser());
     *state = ExternalInviteUiState {
         is_open: true,
         mode: Some(event.mode.clone()),
@@ -399,10 +565,10 @@ fn open_invite_friends_ui(
             .clone()
             .unwrap_or_else(|| "Invite Friends".into()),
         selected: HashSet::new(),
+        masks_identity,
     };
-    presence.refresh(&mut friends);
     despawn_roots(&mut commands, &roots);
-    spawn_picker(&mut commands, &font, &state, &friends);
+    spawn_picker(&mut commands, &font, &state, &friends, &*presentation);
 }
 
 fn close_invite_friends_ui(
@@ -438,7 +604,7 @@ struct InviteUiQueries<'w, 's> {
     roots: Query<'w, 's, Entity, With<ExternalInviteRoot>>,
 }
 
-fn handle_invite_ui_buttons(
+fn handle_invite_ui_buttons<P>(
     activate: On<Activate>,
     mut commands: Commands,
     presence: InvitePresence,
@@ -449,38 +615,57 @@ fn handle_invite_ui_buttons(
     config: Res<ExternalInviteConfig>,
     mut sent: MessageWriter<ExternalInviteSent>,
     mut failed: MessageWriter<ExternalInviteFailed>,
-) {
+    mut presentation: StaticSystemParam<P>,
+) where
+    P: SystemParam + 'static,
+    for<'w, 's> P::Item<'w, 's>: ExternalInvitePresentation,
+{
     if !state.is_open {
         return;
     }
     let Ok((_, action, _, _)) = ui.buttons.get(activate.entity) else {
         return;
     };
+    if matches!(action, Action::Close) {
+        commands.trigger(CloseInviteFriendsUi);
+        return;
+    }
+    if !presentation.allows_invites() {
+        commands.trigger(CloseInviteFriendsUi);
+        return;
+    }
     match action {
         Action::Friend(id, _) => {
-            if !state.selected.remove(id) {
+            if !presentation.allows_friend(id) {
+                state.selected.remove(id);
+            } else if !state.selected.remove(id) {
                 state.selected.insert(id.clone());
             }
         }
         Action::Invite => {
             if state.can_invite() {
-                send_invites(&presence, &state, &config, &mut sent, &mut failed);
+                send_invites(
+                    &presence,
+                    &state,
+                    &config,
+                    &*presentation,
+                    &mut sent,
+                    &mut failed,
+                );
             }
             return;
         }
         Action::Refresh => {
-            presence.refresh(&mut friends);
-            state
-                .selected
-                .retain(|id| friends.friends.iter().any(|friend| friend.id == *id));
+            state.masks_identity = presence.refresh(&mut friends, presentation.aliaser());
+            state.selected.retain(|id| {
+                presentation.allows_friend(id)
+                    && friends.friends.iter().any(|friend| friend.id == *id)
+            });
             despawn_roots(&mut commands, &ui.roots);
-            spawn_picker(&mut commands, &font, &state, &friends);
+            spawn_picker(&mut commands, &font, &state, &friends, &*presentation);
             return;
         }
-        Action::Close => {
-            commands.trigger(CloseInviteFriendsUi);
-            return;
-        }
+        Action::Close => unreachable!(),
         Action::Transport(transport) => state.active_transport = *transport,
     }
 
@@ -506,6 +691,7 @@ fn send_invites(
     presence: &InvitePresence,
     state: &ExternalInviteUiState,
     config: &ExternalInviteConfig,
+    presentation: &impl ExternalInvitePresentation,
     sent: &mut MessageWriter<ExternalInviteSent>,
     failed: &mut MessageWriter<ExternalInviteFailed>,
 ) {
@@ -538,6 +724,13 @@ fn send_invites(
                 return;
             }
             for friend_id in &state.selected {
+                if !presentation.allows_friend(friend_id) {
+                    failed.write(ExternalInviteFailed {
+                        friend_id: Some(friend_id.clone()),
+                        reason: "Invite denied by safety settings".into(),
+                    });
+                    continue;
+                }
                 match presence.invite(friend_id, connect) {
                     Ok(()) => {
                         sent.write(ExternalInviteSent {
@@ -603,11 +796,23 @@ fn button_style(action: &Action, state: &ExternalInviteUiState) -> (String, Colo
     (label, if selected { SELECTED_BG } else { BUTTON_BG }, true)
 }
 
+fn friend_row_label(friend: &ExternalInviteFriend, masks_identity: bool) -> String {
+    if masks_identity || friend.id.provider != ExternalFriendsProvider::Steam {
+        format!("{} — {}", friend.name, friend.state)
+    } else {
+        format!(
+            "{} — {} (Steam:{})",
+            friend.name, friend.state, friend.id.value
+        )
+    }
+}
+
 fn spawn_picker(
     commands: &mut Commands,
     font: &ExternalInviteFont,
     state: &ExternalInviteUiState,
     friends: &ExternalInviteFriends,
+    presentation: &impl ExternalInvitePresentation,
 ) {
     let root = commands
         .spawn((
@@ -657,17 +862,22 @@ fn spawn_picker(
             ChildOf(panel),
         ))
         .id();
-    if friends.friends.is_empty() {
+    let visible_friends: Vec<_> = friends
+        .friends
+        .iter()
+        .filter(|friend| presentation.allows_friend(&friend.id))
+        .collect();
+    if visible_friends.is_empty() {
         spawn_label(commands, list, font, "No Steam friends available.", 18.0);
     }
-    for friend in &friends.friends {
+    for friend in visible_friends {
         spawn_button(
             commands,
             list,
             font,
             Action::Friend(
                 friend.id.clone(),
-                format!("{} — {}", friend.name, friend.state),
+                friend_row_label(friend, state.masks_identity),
             ),
             state,
         );
