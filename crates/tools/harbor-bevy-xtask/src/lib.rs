@@ -86,6 +86,7 @@ impl Default for ProjectPaths {
 #[serde(default, deny_unknown_fields)]
 pub struct BevyConfig {
     pub mode: BevyMode,
+    pub allowed_patches: Vec<String>,
     pub package_list: Option<PathBuf>,
     pub veritasium_repo: Option<PathBuf>,
 }
@@ -95,6 +96,7 @@ pub struct BevyConfig {
 pub enum BevyMode {
     #[default]
     Stock,
+    PinnedPatch,
     #[serde(alias = "veritasium-fork")]
     Veritasium,
 }

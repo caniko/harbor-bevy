@@ -9,11 +9,23 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::{BevyMode, Metadata, Package, Project, cargo_metadata};
+use crate::{BevyConfig, BevyMode, Metadata, Package, Project, cargo_metadata};
 
 pub const ENGINE_LIST: &str = include_str!("../bevy-0.20.1-packages.txt");
 const ENGINE_VERSION: &str = "0.20.1";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const WGPU_PACKAGES: &[&str] = &[
+    "wgpu",
+    "wgpu-core",
+    "wgpu-core-deps-apple",
+    "wgpu-core-deps-emscripten",
+    "wgpu-core-deps-wasm",
+    "wgpu-core-deps-windows-linux-android",
+    "wgpu-hal",
+    "wgpu-macros",
+    "wgpu-naga-bridge",
+    "wgpu-types",
+];
 const REPLICATION: [&str; 3] = [
     "veritasium_wire",
     "veritasium_replicated",
@@ -51,12 +63,12 @@ pub fn run(project: &Project<'_>) -> Result<()> {
     let manifest = project.manifest();
     let content =
         fs::read_to_string(&manifest).with_context(|| format!("read {}", manifest.display()))?;
-    manifest_patches(cfg.mode, &names, &content)?;
-    validate(
+    let (engine, patches) = manifest_patches(cfg, &names, &content)?;
+    validate_graph(
         manifest.parent().context("Cargo manifest has no parent")?,
         cfg.mode,
-        &names,
-        &content,
+        &engine,
+        &patches,
         &cargo_metadata(&manifest, false)?,
     )
 }
@@ -77,7 +89,7 @@ struct Patch {
 }
 
 fn manifest_patches<'a>(
-    mode: BevyMode,
+    cfg: &BevyConfig,
     package_list: &'a str,
     manifest: &str,
 ) -> Result<(BTreeSet<&'a str>, BTreeMap<String, Patch>)> {
@@ -94,23 +106,54 @@ fn manifest_patches<'a>(
         "engine package list mismatch: missing {missing:?}; unexpected {unexpected:?}"
     );
     let manifest: Manifest = toml::from_str(manifest)?;
+    let pinned = cfg.mode == BevyMode::PinnedPatch;
+    if pinned {
+        ensure!(
+            manifest.patch.keys().all(|key| key == "crates-io"),
+            "pinned-patch only permits [patch.crates-io]"
+        );
+    }
     let mut patches = BTreeMap::new();
     for (key, value) in manifest.patch.get("crates-io").into_iter().flatten() {
         let name = value
             .get("package")
             .and_then(toml::Value::as_str)
             .unwrap_or(key);
-        if !engine.contains(name) {
+        if !pinned && !engine.contains(name) {
             continue;
         }
         ensure!(
-            mode == BevyMode::Veritasium,
+            cfg.mode != BevyMode::Stock,
             "stock mode patches engine package {name}"
         );
+        if pinned {
+            ensure!(
+                name == key && cfg.allowed_patches.contains(key),
+                "patch {key} for {name} is not allowed"
+            );
+            ensure!(
+                value.get("branch").is_none() && value.get("tag").is_none(),
+                "branch or tag not allowed for {name}"
+            );
+        }
         let patch: Patch = value
             .clone()
             .try_into()
             .with_context(|| format!("invalid patch for {name}"))?;
+        if pinned {
+            ensure!(
+                patch.path.is_none()
+                    && patch
+                        .git
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
+                    && patch.rev.as_deref().is_some_and(|rev| {
+                        rev.len() == 40
+                            && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    }),
+                "{name} needs git and an immutable 40-character lowercase hex rev"
+            );
+        }
         ensure!(
             patch.path.is_some() ^ patch.git.is_some(),
             "patch for {name} needs exactly one path or git source"
@@ -122,7 +165,7 @@ fn manifest_patches<'a>(
             "multiple patches for {name}"
         );
     }
-    if mode == BevyMode::Veritasium {
+    if cfg.mode == BevyMode::Veritasium {
         let missing: Vec<_> = engine
             .iter()
             .filter(|name| !patches.contains_key(**name))
@@ -140,12 +183,22 @@ fn manifest_patches<'a>(
 /// Validate a manifest and full format-version-1 Cargo metadata for the same workspace.
 pub fn validate(
     manifest_dir: &Path,
-    mode: BevyMode,
+    cfg: &BevyConfig,
     package_list: &str,
     manifest: &str,
     metadata: &str,
 ) -> Result<()> {
-    let (engine, patches) = manifest_patches(mode, package_list, manifest)?;
+    let (engine, patches) = manifest_patches(cfg, package_list, manifest)?;
+    validate_graph(manifest_dir, cfg.mode, &engine, &patches, metadata)
+}
+
+fn validate_graph(
+    manifest_dir: &Path,
+    mode: BevyMode,
+    engine: &BTreeSet<&str>,
+    patches: &BTreeMap<String, Patch>,
+    metadata: &str,
+) -> Result<()> {
     let metadata: Metadata = serde_json::from_str(metadata)?;
     let resolved: BTreeSet<_> = metadata
         .resolve
@@ -162,7 +215,11 @@ pub fn validate(
         .filter(|pkg| resolved.contains(&pkg.id))
     {
         let is_engine = engine.contains(pkg.name.as_str());
-        if !is_engine && !REPLICATION.contains(&pkg.name.as_str()) {
+        let pinned = mode == BevyMode::PinnedPatch
+            && (pkg.name.starts_with("bevy")
+                || pkg.name.starts_with("wgpu")
+                || patches.contains_key(&pkg.name));
+        if !is_engine && !pinned && !REPLICATION.contains(&pkg.name.as_str()) {
             continue;
         }
         if let Some(other) = seen.insert(&pkg.name, &pkg.id) {
@@ -181,8 +238,18 @@ pub fn validate(
                 pkg.name,
                 pkg.version
             );
+        }
+        // Prefixes define the uniqueness check, not who owns a package.
+        if is_engine
+            || (pinned
+                && (WGPU_PACKAGES.contains(&pkg.name.as_str()) || patches.contains_key(&pkg.name)))
+        {
             let matches = match mode {
                 BevyMode::Stock => pkg.source.as_deref() == Some(CRATES_IO),
+                BevyMode::PinnedPatch => match patches.get(&pkg.name) {
+                    Some(patch) => matches_pin(pkg, patch),
+                    None => pkg.source.as_deref() == Some(CRATES_IO),
+                },
                 BevyMode::Veritasium => matches_patch(manifest_dir, pkg, &patches[&pkg.name])?,
             };
             ensure!(
@@ -193,11 +260,30 @@ pub fn validate(
             );
         }
     }
+    if mode == BevyMode::PinnedPatch {
+        for name in patches.keys() {
+            ensure!(seen.contains_key(name), "unused patch for {name}");
+        }
+    }
     ensure!(
         engine_present,
         "metadata contains no resolved Bevy engine crates"
     );
     Ok(())
+}
+
+fn matches_pin(pkg: &Package, patch: &Patch) -> bool {
+    let (Some(git), Some(rev), Some(source)) = (&patch.git, &patch.rev, &pkg.source) else {
+        return false;
+    };
+    let Some((url, reference)) = source
+        .strip_prefix("git+")
+        .and_then(|s| s.split_once("?rev="))
+    else {
+        return false;
+    };
+    url.trim_end_matches(".git") == git.trim_end_matches(".git")
+        && reference.split_once('#') == Some((rev.as_str(), rev.as_str()))
 }
 
 fn matches_patch(dir: &Path, pkg: &Package, patch: &Patch) -> Result<bool> {

@@ -116,7 +116,10 @@ fn fork_needs_all_patches_including_the_hyphenated_name() {
     let verify = |manifest: &str| {
         doctor::validate(
             root.path(),
-            BevyMode::Veritasium,
+            &BevyConfig {
+                mode: BevyMode::Veritasium,
+                ..BevyConfig::default()
+            },
             doctor::ENGINE_LIST,
             manifest,
             &metadata.to_string(),
@@ -146,7 +149,7 @@ fn stock_rejects_forks_wrong_versions_and_duplicate_replication() {
             .collect();
         doctor::validate(
             root.path(),
-            BevyMode::Stock,
+            &BevyConfig::default(),
             doctor::ENGINE_LIST,
             "",
             &json!({"packages": packages, "resolve": {"nodes": nodes}}).to_string(),
@@ -173,6 +176,69 @@ fn stock_rejects_forks_wrong_versions_and_duplicate_replication() {
         );
     }
     verify(vec![stock, replication("veritasium_wire", "a")]).unwrap();
+}
+
+#[test]
+fn pinned_patches_require_exact_manifest_and_resolved_sources() {
+    let cfg: BevyConfig =
+        toml::from_str("mode = 'pinned-patch'\nallowed_patches = ['wgpu', 'bevy_render']").unwrap();
+    let git = "https://example.invalid/engine.git";
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let pin = format!("git = '{git}', rev = '{rev}'");
+    let source = format!("git+{git}?rev={rev}#{rev}");
+    let registry = "registry+https://github.com/rust-lang/crates.io-index";
+    let stock = json!({"name":"bevy", "id":"bevy", "version":"0.20.1", "source":registry});
+    let gpu = json!({"name":"wgpu", "id":"gpu", "version":"30.0.2", "source":source});
+    let render = json!({"name":"bevy_render", "id":"render", "version":"0.20.1", "source":source});
+    let verify = |entry: &str, extra: &[serde_json::Value]| {
+        let mut packages = vec![stock.clone(), render.clone()];
+        packages.extend_from_slice(extra);
+        let nodes: Vec<_> = packages.iter().map(|p| json!({"id": p["id"]})).collect();
+        doctor::validate(
+            Path::new("."),
+            &cfg,
+            doctor::ENGINE_LIST,
+            &format!("[patch.crates-io]\nbevy_render = {{ {pin} }}\n{entry}"),
+            &json!({"packages":packages, "resolve":{"nodes":nodes}}).to_string(),
+        )
+    };
+    let entry = format!("wgpu = {{ {pin} }}");
+    verify(&entry, std::slice::from_ref(&gpu)).unwrap();
+    let local = json!({"name":"bevy-replicated-grid-painter", "id":"app", "version":"0.1.0"});
+    verify(&entry, &[gpu.clone(), local]).unwrap();
+    let hal = json!({"name":"wgpu-hal", "id":"hal", "version":"30.0.2"});
+    assert!(verify(&entry, &[gpu.clone(), hal]).is_err());
+    for spec in [
+        "path = '../wgpu'".to_owned(),
+        format!("git = '{git}', branch = 'trunk'"),
+        format!("{pin}, tag = 'v30.0.2'"),
+        format!("{pin}, branch = 'trunk'"),
+        format!("{pin}, path = '../wgpu'"),
+        format!("git = '{git}', rev = 'deadbeef'"),
+        format!("git = '{git}', rev = '{}'", rev.to_uppercase()),
+    ] {
+        assert!(verify(&format!("wgpu = {{ {spec} }}"), std::slice::from_ref(&gpu)).is_err());
+    }
+    for bad in ["unrelated", "wgpu-hal"] {
+        let manifest = format!("{entry}\n{bad} = {{ {pin} }}");
+        let err = verify(&manifest, std::slice::from_ref(&gpu)).unwrap_err();
+        assert!(err.to_string().contains("not allowed"));
+    }
+    assert!(verify(&entry, &[]).is_err());
+    for wrong in [format!("git+{git}?rev={rev}#deadbeef"), registry.to_owned()] {
+        let mut other = gpu.clone();
+        other["source"] = json!(wrong);
+        assert!(verify(&entry, &[other]).is_err());
+    }
+    for pkg in [&gpu, &render, &stock] {
+        let mut other = pkg.clone();
+        other["id"] = json!("other");
+        for version in [pkg["version"].clone(), json!("31.0.1")] {
+            other["version"] = version;
+            let err = verify(&entry, &[gpu.clone(), other.clone()]).unwrap_err();
+            assert!(err.to_string().contains("multiple identities"));
+        }
+    }
 }
 
 #[test]
