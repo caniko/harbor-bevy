@@ -180,10 +180,8 @@ fn stock_rejects_forks_wrong_versions_and_duplicate_replication() {
 
 #[test]
 fn pinned_patches_require_exact_manifest_and_resolved_sources() {
-    let cfg: BevyConfig = toml::from_str(
-        "mode = 'pinned-patch'\nallowed_patches = ['wgpu', 'bevy_render']",
-    )
-    .unwrap();
+    let cfg: BevyConfig =
+        toml::from_str("mode = 'pinned-patch'\nallowed_patches = ['wgpu', 'bevy_render']").unwrap();
     let git = "https://example.invalid/engine.git";
     let rev = "0123456789abcdef0123456789abcdef01234567";
     let pin = format!("git = '{git}', rev = '{rev}'");
@@ -206,6 +204,10 @@ fn pinned_patches_require_exact_manifest_and_resolved_sources() {
     };
     let entry = format!("wgpu = {{ {pin} }}");
     verify(&entry, std::slice::from_ref(&gpu)).unwrap();
+    let local = json!({"name":"bevy-replicated-grid-painter", "id":"app", "version":"0.1.0"});
+    verify(&entry, &[gpu.clone(), local]).unwrap();
+    let hal = json!({"name":"wgpu-hal", "id":"hal", "version":"30.0.2"});
+    assert!(verify(&entry, &[gpu.clone(), hal]).is_err());
     for spec in [
         "path = '../wgpu'".to_owned(),
         format!("git = '{git}', branch = 'trunk'"),
@@ -218,8 +220,9 @@ fn pinned_patches_require_exact_manifest_and_resolved_sources() {
         assert!(verify(&format!("wgpu = {{ {spec} }}"), std::slice::from_ref(&gpu)).is_err());
     }
     for bad in ["unrelated", "wgpu-hal"] {
-        assert!(verify(&format!("{entry}\n{bad} = {{ {pin} }}"), std::slice::from_ref(&gpu))
-            .unwrap_err().to_string().contains("not allowed"));
+        let manifest = format!("{entry}\n{bad} = {{ {pin} }}");
+        let err = verify(&manifest, std::slice::from_ref(&gpu)).unwrap_err();
+        assert!(err.to_string().contains("not allowed"));
     }
     assert!(verify(&entry, &[]).is_err());
     for wrong in [format!("git+{git}?rev={rev}#deadbeef"), registry.to_owned()] {
@@ -232,8 +235,8 @@ fn pinned_patches_require_exact_manifest_and_resolved_sources() {
         other["id"] = json!("other");
         for version in [pkg["version"].clone(), json!("31.0.1")] {
             other["version"] = version;
-            assert!(verify(&entry, &[gpu.clone(), other.clone()])
-                .unwrap_err().to_string().contains("multiple identities"));
+            let err = verify(&entry, &[gpu.clone(), other.clone()]).unwrap_err();
+            assert!(err.to_string().contains("multiple identities"));
         }
     }
 }

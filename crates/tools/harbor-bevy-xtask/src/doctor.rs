@@ -14,6 +14,18 @@ use crate::{BevyConfig, BevyMode, Metadata, Package, Project, cargo_metadata};
 pub const ENGINE_LIST: &str = include_str!("../bevy-0.20.1-packages.txt");
 const ENGINE_VERSION: &str = "0.20.1";
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const WGPU_PACKAGES: &[&str] = &[
+    "wgpu",
+    "wgpu-core",
+    "wgpu-core-deps-apple",
+    "wgpu-core-deps-emscripten",
+    "wgpu-core-deps-wasm",
+    "wgpu-core-deps-windows-linux-android",
+    "wgpu-hal",
+    "wgpu-macros",
+    "wgpu-naga-bridge",
+    "wgpu-types",
+];
 const REPLICATION: [&str; 3] = [
     "veritasium_wire",
     "veritasium_replicated",
@@ -224,7 +236,11 @@ fn validate_graph(
                 pkg.version
             );
         }
-        if is_engine || pinned {
+        // Prefixes define the uniqueness check, not who owns a package.
+        if is_engine
+            || (pinned
+                && (WGPU_PACKAGES.contains(&pkg.name.as_str()) || patches.contains_key(&pkg.name)))
+        {
             let matches = match mode {
                 BevyMode::Stock => pkg.source.as_deref() == Some(CRATES_IO),
                 BevyMode::PinnedPatch => match patches.get(&pkg.name) {
@@ -257,7 +273,9 @@ fn matches_pin(pkg: &Package, patch: &Patch) -> bool {
     let (Some(git), Some(rev), Some(source)) = (&patch.git, &patch.rev, &pkg.source) else {
         return false;
     };
-    let Some((url, reference)) = source.strip_prefix("git+").and_then(|s| s.split_once("?rev="))
+    let Some((url, reference)) = source
+        .strip_prefix("git+")
+        .and_then(|s| s.split_once("?rev="))
     else {
         return false;
     };
