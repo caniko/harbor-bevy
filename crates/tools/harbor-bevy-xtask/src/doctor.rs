@@ -143,7 +143,10 @@ fn manifest_patches<'a>(
         if pinned {
             ensure!(
                 patch.path.is_none()
-                    && patch.git.as_deref().is_some_and(|url| !url.trim().is_empty())
+                    && patch
+                        .git
+                        .as_deref()
+                        .is_some_and(|url| !url.trim().is_empty())
                     && patch.rev.as_deref().is_some_and(|rev| {
                         rev.len() == 40
                             && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
