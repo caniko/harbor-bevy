@@ -91,22 +91,8 @@ impl Client {
             ));
         }
 
-        let keypair = config.keypair.clone();
-        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(keypair.clone())
-            .with_tokio()
-            .with_tcp(
-                libp2p::tcp::Config::default().nodelay(true),
-                libp2p::noise::Config::new,
-                libp2p::yamux::Config::default,
-            )
-            .map_err(|e| ClientError::Swarm(format!("tcp: {e}")))?
-            .with_quic()
-            .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)
-            .map_err(|e| ClientError::Swarm(format!("relay client: {e}")))?
-            .with_behaviour(ClientBehaviour::new)
-            .map_err(|e| ClientError::Swarm(format!("behaviour: {e}")))?
-            .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
-            .build();
+        let keypair = config.keypair;
+        let mut swarm = client_swarm(keypair.clone())?;
 
         for (index, addr) in config.bootstraps.iter().enumerate() {
             if index > 0 {
@@ -205,6 +191,24 @@ impl Client {
     }
 }
 
+fn client_swarm(keypair: Keypair) -> Result<Swarm<ClientBehaviour>, ClientError> {
+    Ok(libp2p::SwarmBuilder::with_existing_identity(keypair)
+        .with_tokio()
+        .with_tcp(
+            libp2p::tcp::Config::default().nodelay(true),
+            libp2p::noise::Config::new,
+            libp2p::yamux::Config::default,
+        )
+        .map_err(|e| ClientError::Swarm(format!("tcp: {e}")))?
+        .with_quic()
+        .with_relay_client(libp2p::noise::Config::new, libp2p::yamux::Config::default)
+        .map_err(|e| ClientError::Swarm(format!("relay client: {e}")))?
+        .with_behaviour(ClientBehaviour::new)
+        .map_err(|e| ClientError::Swarm(format!("behaviour: {e}")))?
+        .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build())
+}
+
 fn bootstrap_dial_delay(index: usize) -> Duration {
     const BASE_MILLIS: u64 = 100;
     let base = BASE_MILLIS.saturating_mul(index as u64);
@@ -276,7 +280,6 @@ async fn run_swarm(
     type Pending =
         HashMap<request_response::OutboundRequestId, oneshot::Sender<Result<Frame, ClientError>>>;
     let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(HashMap::new()));
-    let mut connected_peers: Vec<PeerId> = Vec::new();
     let mut waiters_for_peer: Vec<oneshot::Sender<PeerId>> = Vec::new();
 
     loop {
@@ -297,7 +300,9 @@ async fn run_swarm(
                         });
                     }
                     Command::AnyPeer { respond } => {
-                        if let Some(p) = connected_peers.first() {
+                        // TCP and QUIC can share a peer. The swarm tracks the
+                        // peer until its last live connection has closed.
+                        if let Some(p) = swarm.connected_peers().next() {
                             let _ = respond.send(*p);
                         } else {
                             waiters_for_peer.push(respond);
@@ -308,15 +313,9 @@ async fn run_swarm(
             event = swarm.select_next_some() => {
                 match event {
                     SwarmEvent::ConnectionEstablished { peer_id, .. } => {
-                        if !connected_peers.contains(&peer_id) {
-                            connected_peers.push(peer_id);
-                        }
                         for w in waiters_for_peer.drain(..) {
                             let _ = w.send(peer_id);
                         }
-                    }
-                    SwarmEvent::ConnectionClosed { peer_id, .. } => {
-                        connected_peers.retain(|p| p != &peer_id);
                     }
                     SwarmEvent::Behaviour(ClientBehaviourEvent::Rendezvous(
                         request_response::Event::Message { message, .. },
@@ -340,5 +339,50 @@ async fn run_swarm(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rendezvous_peer_survives_closing_one_of_two_transports() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut relay = client_swarm(Keypair::generate_ed25519()).unwrap();
+            let mut client = client_swarm(Keypair::generate_ed25519()).unwrap();
+            let peer = *relay.local_peer_id();
+            for addr in ["/ip4/127.0.0.1/tcp/0", "/ip4/127.0.0.1/udp/0/quic-v1"] {
+                relay.listen_on(addr.parse().unwrap()).unwrap();
+            }
+            let mut first = None;
+            loop {
+                tokio::select! {
+                    event = relay.select_next_some() => {
+                        if let SwarmEvent::NewListenAddr { address, .. } = event {
+                            client.dial(address).unwrap();
+                        }
+                    }
+                    event = client.select_next_some() => match event {
+                        SwarmEvent::ConnectionEstablished { connection_id, .. } => {
+                            if let Some(id) = first {
+                                assert!(client.close_connection(id));
+                            } else {
+                                first = Some(connection_id);
+                            }
+                        }
+                        SwarmEvent::ConnectionClosed { num_established: 1, .. } => break,
+                        _ => {}
+                    }
+                }
+            }
+            let (tx, rx) = mpsc::channel(1);
+            tokio::spawn(run_swarm(client, rx, Duration::from_secs(1)));
+            let (respond, reply) = oneshot::channel();
+            tx.send(Command::AnyPeer { respond }).await.unwrap();
+            assert_eq!(reply.await.unwrap(), peer);
+        })
+        .await
+        .expect("surviving connection must satisfy discovery");
     }
 }

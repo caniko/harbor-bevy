@@ -12,9 +12,9 @@ repository = "https://github.com/caniko/harbor-bevy"
 [workspace.dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-fragpipe = { git = "https://github.com/caniko/fragpipe", rev = "0feac7387cdd2099c8fe21d91a19a8853a11eaef" }
-steampipe = { git = "https://github.com/caniko/steampipe", rev = "1544cba5fb25eabc5c8ff3fb9f415bbd536c7230" }
-mcp-layer = { git = "https://github.com/caniko/steampipe", rev = "1544cba5fb25eabc5c8ff3fb9f415bbd536c7230" }
+fragpipe = { git = "https://github.com/caniko/fragpipe", rev = "45c0ba75b9730fda81980953036e709b40e03e8a" }
+steampipe = { git = "https://github.com/caniko/steampipe", rev = "f574bedc0740ad2fe4b1465d816362ff5664a9ac" }
+mcp-layer = { git = "https://github.com/caniko/steampipe", rev = "f574bedc0740ad2fe4b1465d816362ff5664a9ac" }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

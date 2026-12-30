@@ -1,5 +1,5 @@
-//! Bevy-independent release metadata: version identity, public HTTPS URL gate,
-//! and artifact-manifest schema. No hashing, tagging, or dist writes.
+//! Bevy-independent release metadata, public HTTPS URLs and artifact manifests.
+//! No hashing, tagging, or dist writes.
 
 use std::error::Error;
 use std::fmt;
@@ -30,6 +30,8 @@ impl<'a> ReleaseVersion<'a> {
         self.semver
     }
 
+    /// Legacy encoding for plain versions, not uploads. For candidates use
+    /// the free function [`crate::android_version_code`].
     pub fn android_version_code(
         self,
         policy: AndroidVersionCodePolicy,
@@ -39,7 +41,8 @@ impl<'a> ReleaseVersion<'a> {
     }
 }
 
-/// Android `versionCode` = `major * 1_000_000 + minor * 10_000 + patch`.
+/// Legacy, sequence-free encoding for existing metadata consumers.
+/// New uploads use [`android_version_code`] and [`validate_android_version_code`].
 ///
 /// Component bounds (collision-free and monotonic): major `0..=4293`,
 /// minor `0..=99`, patch `0..=9999`.
@@ -65,6 +68,51 @@ impl AndroidVersionCodePolicy {
     }
 }
 
+const MAX_RC_SEQ: u32 = 999;
+
+fn android_candidate_base(major: u32, minor: u32, patch: u32) -> Result<u32, &'static str> {
+    // Reserve two digits each for minor and patch. The entire candidate band
+    // must fit under Google Play's 2,100,000,000 versionCode ceiling.
+    if major > 209 || minor > 99 || patch > 99 {
+        return Err("Android candidates require major <= 209, minor <= 99 and patch <= 99");
+    }
+    Ok(major * 10_000_000 + minor * 100_000 + patch * 1_000)
+}
+
+/// Encode `major.minor.patch-rc.rc_seq` as
+/// `major * 10_000_000 + minor * 100_000 + patch * 1_000 + rc_seq`.
+/// Use [`validate_android_version_code`] with the Play high-water mark before upload.
+///
+/// # Panics
+/// If major exceeds 209, minor or patch exceeds 99, or `rc_seq` is outside 1..=999.
+pub fn android_version_code(major: u32, minor: u32, patch: u32, rc_seq: u32) -> u32 {
+    assert!((1..=MAX_RC_SEQ).contains(&rc_seq), "rc_seq must be 1..=999");
+    android_candidate_base(major, minor, patch).expect("invalid Android release version") + rc_seq
+}
+
+/// Check a candidate against its release band and the highest code already uploaded.
+pub fn validate_android_version_code(
+    major: u32,
+    minor: u32,
+    patch: u32,
+    code: u32,
+    min_play_high_water: Option<u32>,
+) -> Result<(), String> {
+    let base = android_candidate_base(major, minor, patch)?;
+    let band = base + 1..=base + MAX_RC_SEQ;
+    if !band.contains(&code) {
+        return Err(format!(
+            "versionCode {code} outside {major}.{minor}.{patch} band {band:?}"
+        ));
+    }
+    if let Some(high_water) = min_play_high_water.filter(|&mark| code <= mark) {
+        return Err(format!(
+            "versionCode {code} must exceed Play high-water mark {high_water}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VersionError {
     InvalidSemver,
@@ -88,6 +136,17 @@ impl Error for VersionError {}
 
 pub fn is_release_application_id(candidate: &str, expected: &str) -> bool {
     !expected.is_empty() && candidate == expected
+}
+
+/// Public POST endpoints served behind the site's `/broker` prefix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BrokerEndpoint {
+    SteamAttest,
+    PlayNonce,
+    PlayAttest,
+    Reports,
+    DenyRules,
+    Deletion,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,6 +189,19 @@ impl PublicUrls {
             None => Err(PublicUrlError::MissingPublicUrl),
             Some(url) => Self::from_base(url),
         }
+    }
+
+    /// Append the route without dropping the site's path or the `/broker` prefix.
+    pub fn broker_url(&self, endpoint: BrokerEndpoint) -> String {
+        let path = match endpoint {
+            BrokerEndpoint::SteamAttest => "/v1/attest/steam",
+            BrokerEndpoint::PlayNonce => "/v1/attest/play/nonce",
+            BrokerEndpoint::PlayAttest => "/v1/attest/play",
+            BrokerEndpoint::Reports => "/v1/reports",
+            BrokerEndpoint::DenyRules => "/v1/deny-rules",
+            BrokerEndpoint::Deletion => "/v1/deletion",
+        };
+        format!("{}{path}", self.broker)
     }
 }
 
@@ -265,4 +337,89 @@ fn is_placeholder_host(host: &str) -> bool {
         .to_ascii_lowercase()
         .split('.')
         .any(|label| matches!(label, "localhost" | "example"))
+}
+
+#[cfg(test)]
+mod public_url_tests {
+    use super::{BrokerEndpoint, PublicUrls};
+
+    #[test]
+    fn public_routes_keep_the_broker_prefix() {
+        let urls = PublicUrls::from_base("https://game.studio.test").unwrap();
+        assert_eq!(urls.broker, "https://game.studio.test/broker");
+        for (endpoint, path) in [
+            (BrokerEndpoint::SteamAttest, "/v1/attest/steam"),
+            (BrokerEndpoint::PlayNonce, "/v1/attest/play/nonce"),
+            (BrokerEndpoint::PlayAttest, "/v1/attest/play"),
+            (BrokerEndpoint::Reports, "/v1/reports"),
+            (BrokerEndpoint::DenyRules, "/v1/deny-rules"),
+            (BrokerEndpoint::Deletion, "/v1/deletion"),
+        ] {
+            assert_eq!(
+                urls.broker_url(endpoint),
+                format!("https://game.studio.test/broker{path}")
+            );
+        }
+    }
+
+    #[test]
+    fn deletion_api_and_store_link_keep_the_site_path() {
+        let urls = PublicUrls::from_base("https://studio.test/game/").unwrap();
+        assert_eq!(
+            urls.broker_url(BrokerEndpoint::Deletion),
+            "https://studio.test/game/broker/v1/deletion"
+        );
+        assert_eq!(
+            urls.deletion,
+            "https://studio.test/game/diagnostics#delete-data"
+        );
+    }
+}
+
+#[cfg(test)]
+mod android_candidate_tests {
+    use super::{android_version_code, validate_android_version_code};
+
+    #[test]
+    fn successive_candidates_and_patches_have_disjoint_codes() {
+        assert_eq!(android_version_code(0, 2, 0, 1), 200_001);
+        assert_eq!(android_version_code(0, 2, 0, 2), 200_002);
+        assert_eq!(android_version_code(0, 2, 1, 1), 201_001);
+        assert!(android_version_code(0, 2, 0, 999) < android_version_code(0, 2, 1, 1));
+        assert!(android_version_code(0, 2, 99, 999) < android_version_code(0, 3, 0, 1));
+        assert!(android_version_code(0, 99, 99, 999) < android_version_code(1, 0, 0, 1));
+    }
+
+    #[test]
+    fn only_accepts_the_release_band_above_the_play_high_water_mark() {
+        for code in [200_000, 201_000, 201_001] {
+            assert!(validate_android_version_code(0, 2, 0, code, None).is_err());
+        }
+        assert!(validate_android_version_code(0, 2, 0, 200_001, None).is_ok());
+        assert!(validate_android_version_code(0, 2, 0, 200_999, Some(200_998)).is_ok());
+        assert!(validate_android_version_code(0, 2, 0, 200_002, Some(200_001)).is_ok());
+        assert!(validate_android_version_code(0, 2, 0, 200_002, Some(200_002)).is_err());
+        assert!(validate_android_version_code(0, 2, 0, 200_002, Some(200_003)).is_err());
+    }
+
+    #[test]
+    fn rejects_component_carry_and_play_overflow() {
+        assert!(validate_android_version_code(0, 2, 100, 300_001, None).is_err());
+        assert!(validate_android_version_code(0, 100, 0, 10_000_001, None).is_err());
+        assert!(validate_android_version_code(210, 0, 0, 2_100_000_001, None).is_err());
+        assert!(validate_android_version_code(u32::MAX, 0, 0, 1, None).is_err());
+        assert_eq!(android_version_code(209, 99, 99, 999), 2_099_999_999);
+    }
+
+    #[test]
+    #[should_panic(expected = "rc_seq")]
+    fn rejects_sequence_zero() {
+        android_version_code(0, 2, 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "rc_seq")]
+    fn rejects_sequence_carry() {
+        android_version_code(0, 2, 0, 1_000);
+    }
 }
