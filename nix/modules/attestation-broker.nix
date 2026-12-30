@@ -6,6 +6,7 @@
 }: let
   cfg = config.services.attestation-broker;
   inherit (lib) mkOption types;
+  appId = types.ints.between 1 4294967295;
   credential = types.strMatching "/[^\n\r]*";
   isRuntimePath = path:
     builtins.isString path
@@ -42,8 +43,15 @@ in {
       description = "HTTP bind address and port.";
     };
     steamAppId = mkOption {
-      type = types.ints.positive;
-      description = "Steam App ID accepted by the broker.";
+      type = appId;
+      description = "Legacy single Steam AppID, used only when steamAppIds is unset.";
+    };
+    steamAppIds = mkOption {
+      type = types.addCheck (types.nonEmptyListOf appId) (ids: lib.unique ids == ids);
+      default = [cfg.steamAppId];
+      defaultText = lib.literalExpression "[ config.services.attestation-broker.steamAppId ]";
+      example = [4361970 4377140];
+      description = "Distinct Steam AppIDs accepted in order for ticket verification.";
     };
     playPackage = mkOption {
       type = types.nonEmptyStr;
@@ -61,7 +69,12 @@ in {
     playIntegrityServiceAccountFile = mkOption {
       type = types.nullOr credential;
       default = null;
-      description = "Runtime credential file for the Play Integrity service account; null disables Play verification.";
+      description = "Runtime service-account JSON for the playintegrity OAuth scope only; null disables Play verification.";
+    };
+    playIntegrityMaxDailyDecodes = mkOption {
+      type = types.ints.between 0 10000;
+      default = 9000;
+      description = "Maximum Play Integrity decode attempts per UTC day, including failures. Zero blocks all decodes.";
     };
     tokenHmacKeyFile = mkOption {
       type = credential;
@@ -102,10 +115,11 @@ in {
     clientIpHeader = mkOption {
       type = types.nullOr (types.strMatching "[!#$%&'*+.^_`|~0-9A-Za-z-]+");
       default = null;
+      example = "X-Proxy-Client-IP";
       description = ''
-        Header used for nonce and deletion rate limits. Set only behind a trusted
-        proxy that overwrites it or appends the client IP to the last header line.
-        Null uses the socket peer address.
+        Header overwritten with one bare client IP by a trusted loopback proxy.
+        Missing, repeated or malformed values (including address lists) are
+        rejected on public POSTs. Null keys rate limits on the socket peer.
       '';
     };
     stateDir = mkOption {
@@ -134,6 +148,8 @@ in {
         {
           TOKEN_HMAC_KEY_FILE = "%d/token-hmac-key";
           DETRITUS_TOKEN_FILE = "%d/detritus-token";
+          STEAM_APP_IDS = lib.concatMapStringsSep "," toString cfg.steamAppIds;
+          PLAY_INTEGRITY_MAX_DAILY_DECODES = toString cfg.playIntegrityMaxDailyDecodes;
         }
         // lib.optionalAttrs (cfg.steamWebApiKeyFile != null) {
           STEAM_WEB_API_KEY_FILE = "%d/steam-web-api-key";
@@ -150,8 +166,6 @@ in {
             "${cfg.package}/bin/attestation-broker"
             "--bind"
             cfg.bind
-            "--steam-app-id"
-            cfg.steamAppId
             "--play-package"
             cfg.playPackage
             "--play-age-hash-domain"

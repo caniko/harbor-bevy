@@ -2,6 +2,8 @@
 //!
 //! HTTP/1.1 broker ingress, with Detritus HTTP and OTLP gRPC upstreams.
 
+use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Write as _};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,23 +14,30 @@ use std::time::Instant;
 use attestation_broker::{
     AttestedGrant, Broker, BrokerConfig, BrokerError, DELETION_QUEUE_FILENAME, DELETION_TICK_SECS,
     DeletionQueue, DetritusClient, DiagnosticEnvelope, DiagnosticKind, FileReportSink,
-    GooglePlayIntegrity, HttpReply, ReviewedDenyRulesStore, SecretStore, ServiceAccount,
-    TokenVerifier, run_deletion_tick,
+    GooglePlayIntegrity, HttpReply, PlayIntegrityApi, ReviewedDenyRulesStore, SecretStore,
+    ServiceAccount, SteamWebApi, TokenVerifier, run_deletion_tick,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use clap::Parser;
 use diagnostics_policy::DeleteRequest;
 use platform_attestation::{
-    AgeRangeSource, AttestationPolicy, InstantSource as _, SteamTicket, caller_bucket,
+    AgeRangeSource, AttestationPolicy, InstantSource as _, IssuedNonces, PLAY_NONCE_TTL_SECS,
+    PlayAgeClaim, SteamTicket, caller_bucket,
 };
 
 #[derive(Parser)]
 struct Args {
     #[arg(long, default_value = "127.0.0.1:8080")]
     bind: String,
-    #[arg(long)]
-    steam_app_id: u32,
+    /// Comma-separated Steam AppIDs, tried in order for ticket-only clients.
+    #[arg(long, env = "STEAM_APP_IDS", value_parser = steam_app_ids, required_unless_present = "steam_app_id")]
+    steam_app_ids: Option<SteamAppIds>,
+    #[arg(long, env = "STEAM_APP_ID", conflicts_with = "steam_app_ids")]
+    steam_app_id: Option<std::num::NonZeroU32>,
+    /// UTC-day ceiling on Play decode attempts, including upstream errors.
+    #[arg(long, env = "PLAY_INTEGRITY_MAX_DAILY_DECODES", default_value_t = 9000, value_parser = clap::value_parser!(u32).range(0..=10_000))]
+    play_integrity_max_daily_decodes: u32,
     #[arg(long, env = "ATTESTATION_PLAY_PACKAGE", value_parser = clap::builder::NonEmptyStringValueParser::new())]
     play_package: String,
     #[arg(long, env = "ATTESTATION_PLAY_AGE_HASH_DOMAIN", value_parser = clap::builder::NonEmptyStringValueParser::new())]
@@ -56,15 +65,31 @@ struct Args {
     /// an adult. Default: ID-checked tiers only.
     #[arg(long, default_value = "TIER_C,TIER_D")]
     play_adult_age_sources: String,
-    /// Header a trusted reverse proxy sets to the client address (e.g.
-    /// X-Forwarded-For). Unset: rate limits key on the socket peer, and any
-    /// such header is ignored. Set it only behind a proxy that overwrites or
-    /// appends it; the rightmost entry of the last header line is used.
+    /// Single IP header overwritten by a trusted loopback proxy. Otherwise use the peer.
     #[arg(long)]
-    client_ip_header: Option<String>,
+    client_ip_header: Option<http::HeaderName>,
     /// File containing the deny-rule operator bearer token. Overrides OPERATOR_TOKEN_FILE.
     #[arg(long)]
     operator_token_file: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct SteamAppIds(Vec<u32>);
+
+fn steam_app_ids(input: &str) -> Result<SteamAppIds, &'static str> {
+    let mut ids = Vec::new();
+    for item in input.split(',').map(str::trim) {
+        let id = item
+            .parse::<u32>()
+            .ok()
+            .filter(|&id| id != 0 && item.bytes().all(|b| b.is_ascii_digit()))
+            .ok_or("expected comma-separated positive Steam AppIDs")?;
+        if ids.contains(&id) {
+            return Err("duplicate Steam AppID");
+        }
+        ids.push(id);
+    }
+    Ok(SteamAppIds(ids))
 }
 
 struct EnvSecrets {
@@ -103,7 +128,7 @@ fn env_or_file(name: &str) -> Result<Option<String>, std::io::Error> {
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
         return None;
     }
     (0..hex.len())
@@ -163,6 +188,7 @@ impl attestation_broker::SteamWebApi for ReqwestSteamApi {
     }
 }
 
+#[derive(Clone)]
 struct ReqwestDetritus {
     client: reqwest::Client,
     grpc: reqwest::Client,
@@ -365,7 +391,326 @@ fn play_client(client: &reqwest::Client) -> Option<GooglePlayIntegrity<ReqwestHt
     }
 }
 
-type SharedBroker = Arc<tokio::sync::Mutex<Broker<Option<ReqwestSteamApi>, ReqwestDetritus>>>;
+const PLAY_NONCE: &str = "/v1/attest/play/nonce";
+const PLAY_ATTEST: &str = "/v1/attest/play";
+
+const PLAY_WINDOW: u64 = 600;
+
+struct PlayLimits {
+    // Only keyed address buckets and admission times survive a restart.
+    // Nonces and their exact owners remain process-local.
+    key: ring::hmac::Key,
+    attempts: HashMap<String, [Vec<u64>; 2]>,
+    dir: PathBuf,
+    journal: Option<BufWriter<std::fs::File>>,
+    next_compaction: u64,
+    owners: HashMap<String, (IpAddr, u64)>,
+    next_sweep: u64,
+}
+
+impl PlayLimits {
+    fn open(dir: &Path, secret: &[u8], now: u64) -> Result<Self, BrokerError> {
+        use ring::hmac::{HMAC_SHA256, Key, sign};
+        let key = sign(&Key::new(HMAC_SHA256, secret), b"play-attempt-bucket-v1");
+        let mut limits = Self {
+            key: Key::new(HMAC_SHA256, key.as_ref()),
+            attempts: HashMap::new(),
+            dir: dir.to_owned(),
+            journal: None,
+            next_compaction: 0,
+            owners: HashMap::new(),
+            next_sweep: 0,
+        };
+        let file = match std::fs::File::open(dir.join("play-attempts.jsonl")) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(limits),
+            Err(_) => return Err(BrokerError::Storage),
+        };
+        let records =
+            serde_json::Deserializer::from_reader(BufReader::new(file))
+                .into_iter::<(String, bool, u64)>();
+        for record in records {
+            let (bucket, attest, at) = record.map_err(|_| BrokerError::Storage)?;
+            if at.saturating_add(PLAY_WINDOW) > now {
+                limits.attempts.entry(bucket).or_default()[usize::from(attest)].push(at);
+            }
+        }
+        Ok(limits)
+    }
+
+    // Rebuild once on first use and once per window, not per request. A
+    // failed append also forces a rebuild before another admission.
+    fn compact(&mut self, now: u64) -> std::io::Result<()> {
+        let dir = &self.dir;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        {
+            let mut out = BufWriter::new(&mut tmp);
+            for (bucket, routes) in &self.attempts {
+                for (route, times) in routes.iter().enumerate() {
+                    for &at in times {
+                        if at.saturating_add(PLAY_WINDOW) > now {
+                            serde_json::to_writer(&mut out, &(bucket, route == 1, at))?;
+                            out.write_all(b"\n")?;
+                        }
+                    }
+                }
+            }
+            out.flush()?;
+        }
+        tmp.as_file().sync_all()?;
+        let file = tmp.persist(dir.join("play-attempts.jsonl"))?;
+        std::fs::File::open(dir)?.sync_all()?;
+        self.journal = Some(BufWriter::new(file));
+        self.next_compaction = now.saturating_add(PLAY_WINDOW);
+        Ok(())
+    }
+
+    // Four requests per rolling ten minutes, independently for each endpoint.
+    // Keep active buckets at capacity: never evict a limit to admit a new IP.
+    fn admit(&mut self, caller: IpAddr, path: &str, now: u64) -> Result<(), BrokerError> {
+        let attest = path == PLAY_ATTEST;
+        if now >= self.next_sweep {
+            self.next_sweep = now.saturating_add(60);
+            self.owners.retain(|_, (_, expiry)| *expiry > now);
+            self.attempts.retain(|_, routes| {
+                for times in routes.iter_mut() {
+                    times.retain(|t| t.saturating_add(PLAY_WINDOW) > now);
+                }
+                routes.iter().any(|times| !times.is_empty())
+            });
+        }
+        let addr = match caller_bucket(caller) {
+            IpAddr::V4(addr) => addr.to_ipv6_mapped(),
+            IpAddr::V6(addr) => addr,
+        };
+        let bucket = URL_SAFE_NO_PAD.encode(ring::hmac::sign(&self.key, &addr.octets()));
+        if self.attempts.len() >= IssuedNonces::MAX_OUTSTANDING
+            && !self.attempts.contains_key(&bucket)
+        {
+            return Err(BrokerError::RateLimited);
+        }
+        if self.journal.is_none() || now >= self.next_compaction {
+            self.compact(now).map_err(|_| BrokerError::Storage)?;
+        }
+        let route = usize::from(attest);
+        if let Some(routes) = self.attempts.get_mut(&bucket) {
+            routes[route].retain(|t| t.saturating_add(PLAY_WINDOW) > now);
+            if routes[route].len() >= 4 {
+                return Err(BrokerError::RateLimited);
+            }
+        }
+        let mut out = self.journal.take().ok_or(BrokerError::Storage)?;
+        serde_json::to_writer(&mut out, &(&bucket, attest, now))
+            .map_err(|_| BrokerError::Storage)?;
+        out.write_all(b"\n")
+            .and_then(|()| out.flush())
+            .and_then(|()| out.get_ref().sync_data())
+            .map_err(|_| BrokerError::Storage)?;
+        self.journal = Some(out);
+        self.attempts.entry(bucket).or_default()[route].push(now);
+        Ok(())
+    }
+
+    fn take_nonce(&mut self, nonce: &str, caller: IpAddr) -> Result<(), BrokerError> {
+        if !matches!(self.owners.get(nonce), Some((owner, _)) if *owner == caller.to_canonical()) {
+            return Err(BrokerError::Replayed);
+        }
+        self.owners.remove(nonce);
+        Ok(())
+    }
+}
+
+// Standard tokens are opaque base64url. Also accept the compact JWE envelope
+// (direct encryption leaves the encrypted-key field empty). Only Google can
+// establish authenticity; this check bounds work and rejects malformed input.
+fn play_token_shape(token: &str) -> bool {
+    const MAX: usize = 16 * 1024;
+    if !(128..=MAX).contains(&token.len()) {
+        return false;
+    }
+    let mut buf = [0; MAX * 3 / 4];
+    if !token.contains('.') {
+        return URL_SAFE_NO_PAD.decode_slice(token, &mut buf).is_ok()
+            || base64::engine::general_purpose::URL_SAFE
+                .decode_slice(token, &mut buf)
+                .is_ok();
+    }
+    let mut fields = token.split('.');
+    for i in 0..5 {
+        let Some(field) = fields.next() else {
+            return false;
+        };
+        if (field.is_empty() && i != 1) || URL_SAFE_NO_PAD.decode_slice(field, &mut buf).is_err() {
+            return false;
+        }
+    }
+    fields.next().is_none()
+}
+
+struct BudgetedPlay<P> {
+    upstream: P,
+    max: u32,
+    path: PathBuf,
+    usage: Mutex<Option<(u64, u32)>>,
+    metrics: Arc<Metrics>,
+}
+
+impl<P> BudgetedPlay<P> {
+    fn new(upstream: P, max: u32, dir: &Path, metrics: Arc<Metrics>) -> Self {
+        Self {
+            upstream,
+            max,
+            path: dir.join("play-decodes.json"),
+            usage: Mutex::default(),
+            metrics,
+        }
+    }
+
+    // The deletion queue holds the state directory's writer lock while serving.
+    // Reserve durably before OAuth/decode, never refund uncertain outcomes, and
+    // never reset to an earlier UTC day if the clock moves backwards.
+    fn reserve(&self, now: u64) -> Result<(), BrokerError> {
+        let today = now / 86_400;
+        let mut usage = self.usage.lock().map_err(|_| BrokerError::Storage)?;
+        let (day, used) = match *usage {
+            Some(counts) => counts,
+            None => match std::fs::read(&self.path) {
+                Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| BrokerError::Storage)?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (today, 0),
+                Err(_) => return Err(BrokerError::Storage),
+            },
+        };
+        let used = if day < today { 0 } else { used };
+        if day > today || used >= self.max {
+            *usage = Some((day, used));
+            self.metrics
+                .play_budget_rejections
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(BrokerError::RateLimited);
+        }
+        let next = (today, used + 1);
+        let dir = self.path.parent().ok_or(BrokerError::Storage)?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|_| BrokerError::Storage)?;
+        serde_json::to_writer(&mut tmp, &next).map_err(|_| BrokerError::Storage)?;
+        tmp.as_file().sync_all().map_err(|_| BrokerError::Storage)?;
+        tmp.persist(&self.path).map_err(|_| BrokerError::Storage)?;
+        *usage = Some(next);
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| BrokerError::Storage)
+    }
+}
+
+impl<P: PlayIntegrityApi> PlayIntegrityApi for BudgetedPlay<P> {
+    fn decode_integrity_token(
+        &self,
+        package: &str,
+        token: &str,
+        now: u64,
+    ) -> Result<String, BrokerError> {
+        tokio::task::block_in_place(|| self.reserve(now))?;
+        self.upstream.decode_integrity_token(package, token, now)
+    }
+}
+
+// The library binds each Steam response to exactly one configured AppID. Keep
+// that binding (and its replay cache) for each app, not one broker per request.
+struct Brokers<W = Option<ReqwestSteamApi>, D = ReqwestDetritus> {
+    apps: Vec<(u32, tokio::sync::Mutex<Broker<W, D>>)>,
+    play: Option<tokio::sync::Mutex<PlayLimits>>,
+}
+
+impl<W: SteamWebApi, D: DetritusClient> Brokers<W, D> {
+    fn new(
+        app_id: u32,
+        primary: Broker<W, D>,
+        play: Option<(impl PlayIntegrityApi + Send + Sync + 'static, PlayLimits)>,
+    ) -> Self {
+        let (primary, play) = match play {
+            Some((api, limits)) => (
+                primary.with_play(api),
+                Some(tokio::sync::Mutex::new(limits)),
+            ),
+            None => (primary, None),
+        };
+        Self {
+            apps: vec![(app_id, tokio::sync::Mutex::new(primary))],
+            play,
+        }
+    }
+
+    async fn play_limits(&self) -> Result<tokio::sync::MutexGuard<'_, PlayLimits>, BrokerError> {
+        let limits = self
+            .play
+            .as_ref()
+            .ok_or(BrokerError::Unavailable("play attestation disabled"))?;
+        Ok(limits.lock().await)
+    }
+
+    async fn admit_play(
+        &self,
+        caller: IpAddr,
+        path: &str,
+        clock: &impl platform_attestation::InstantSource,
+    ) -> Result<(), BrokerError> {
+        let mut limits = self.play_limits().await?;
+        tokio::task::block_in_place(|| limits.admit(caller, path, clock.now_secs()))
+    }
+
+    async fn issue_nonce(
+        &self,
+        caller: IpAddr,
+        clock: &impl platform_attestation::InstantSource,
+    ) -> Result<String, BrokerError> {
+        let nonce = self.lock().await.issue_play_nonce(caller, clock)?;
+        let expires = clock.now_secs().saturating_add(PLAY_NONCE_TTL_SECS);
+        self.play_limits()
+            .await?
+            .owners
+            .insert(nonce.clone(), (caller.to_canonical(), expires));
+        Ok(nonce)
+    }
+
+    async fn begin_play(
+        &self,
+        caller: IpAddr,
+        nonce: &str,
+        clock: &impl platform_attestation::InstantSource,
+    ) -> Result<attestation_broker::PendingPlay, BrokerError> {
+        self.play_limits().await?.take_nonce(nonce, caller)?;
+        self.lock().await.begin_play(nonce, clock)
+    }
+
+    // Non-Steam routes always share the primary broker's state.
+    async fn lock(&self) -> tokio::sync::MutexGuard<'_, Broker<W, D>> {
+        self.apps[0].1.lock().await
+    }
+
+    async fn attest_steam(
+        &self,
+        ticket: &SteamTicket,
+        body: &serde_json::Value,
+        clock: &impl platform_attestation::InstantSource,
+    ) -> Result<AttestedGrant, BrokerError> {
+        // A caller-supplied ID can only narrow the server-side allowlist.
+        let mut rejection = BrokerError::WrongApp;
+        for (id, app) in &self.apps {
+            if ["app_id", "steam_app_id", "appid"].iter().any(|key| {
+                body.get(*key)
+                    .is_some_and(|value| value.as_u64() != Some(u64::from(*id)))
+            }) {
+                continue;
+            }
+            match app.lock().await.attest_steam(ticket, None, clock) {
+                Err(err @ (BrokerError::WrongApp | BrokerError::Malformed(_))) => rejection = err,
+                result => return result,
+            }
+        }
+        Err(rejection)
+    }
+}
+
+type SharedBroker = Arc<Brokers>;
 type SharedDeletionQueue = Arc<Mutex<DeletionQueue>>;
 
 // Wait on the async side so disconnected clients cannot pile up blocking jobs.
@@ -587,20 +932,27 @@ const UPSTREAM_CONNECT_TIMEOUT_SECS: u64 = 5;
 /// sequential Google calls, which must fit the connection deadline.
 const UPSTREAM_TIMEOUT_SECS: u64 = 10;
 
-/// The address rate limits key on: the socket peer, or, only when the
-/// operator configured `--client-ip-header`, the rightmost address in that
-/// header (the one the trusted proxy appended). A missing or unparsable value
-/// falls back to the peer.
-fn client_ip(peer: IpAddr, forwarded: Option<&str>) -> IpAddr {
-    forwarded
-        .and_then(|value| value.rsplit(',').next())
-        .map(str::trim)
-        .and_then(|last| {
-            last.parse::<IpAddr>()
-                .ok()
-                .or_else(|| last.parse::<SocketAddr>().ok().map(|addr| addr.ip()))
-        })
-        .unwrap_or(peer)
+fn client_ip(
+    peer: IpAddr,
+    headers: &http::HeaderMap,
+    trusted: Option<&http::HeaderName>,
+) -> Option<IpAddr> {
+    let peer = peer.to_canonical();
+    let Some(name) = trusted else {
+        return Some(peer);
+    };
+    if !peer.is_loopback() {
+        return None;
+    }
+    let mut values = headers.get_all(name).iter();
+    let ip = values
+        .next()?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<IpAddr>()
+        .ok()?;
+    values.next().is_none().then(|| ip.to_canonical())
 }
 
 enum RouteBody {
@@ -672,6 +1024,11 @@ async fn route_with_clock<C: platform_attestation::InstantSource + Send + Sync +
             return owned(error_body(err));
         }
     }
+    if matches!(path, PLAY_NONCE | PLAY_ATTEST)
+        && let Err(err) = broker.admit_play(caller, path, &now).await
+    {
+        return owned(error_body(err));
+    }
     if path == "/v1/deletion"
         && let Err(err) = broker.lock().await.admit_deletion(caller, &now)
     {
@@ -734,17 +1091,16 @@ async fn route_post<C: platform_attestation::InstantSource + Send + Sync + 'stat
                     .and_then(|v| v.as_str())
                     .map(str::to_string),
             };
-            let mut broker = broker.lock().await;
-            grant_body(broker.attest_steam(&ticket, None, &now))
+            grant_body(broker.attest_steam(&ticket, &body, &now).await)
         }
-        "/v1/attest/play/nonce" => {
-            let issued = broker.lock().await.issue_play_nonce(caller, &now);
+        PLAY_NONCE => {
+            let issued = broker.issue_nonce(caller, &now).await;
             match issued {
                 Ok(nonce) => (200, serde_json::json!({"nonce": nonce})),
                 Err(err) => error_body(err),
             }
         }
-        "/v1/attest/play" => {
+        PLAY_ATTEST => {
             let (Some(token), Some(claim), Some(nonce)) =
                 (field("token"), field("claim"), field("nonce"))
             else {
@@ -752,11 +1108,20 @@ async fn route_post<C: platform_attestation::InstantSource + Send + Sync + 'stat
                     "token, claim and nonce required".into(),
                 ));
             };
+            if !play_token_shape(token) || PlayAgeClaim::parse(claim).is_none() {
+                return error_body(BrokerError::Malformed("invalid Play token or claim".into()));
+            }
             // Spend the nonce under the lock, then run the Google round trip
             // without it: a stalled decode must not hold every other route.
-            let started = broker.lock().await.begin_play(nonce, &now);
+            let started = broker.begin_play(caller, nonce, &now).await;
             let decoded = match started.and_then(|pending| pending.decode(token, now.now_secs())) {
                 Ok(decoded) => decoded,
+                Err(BrokerError::RateLimited) => {
+                    return (
+                        429,
+                        serde_json::json!({"error": "daily Play decode limit reached"}),
+                    );
+                }
                 Err(err) => return error_body(err),
             };
             let finished = broker
@@ -909,6 +1274,7 @@ fn json_bytes_reply(
 
 struct Metrics {
     responses: Mutex<std::collections::BTreeMap<u16, u64>>,
+    play_budget_rejections: AtomicU64,
     started: Instant,
     // Zero until the executor first makes progress; then elapsed seconds + 1.
     last_progress: AtomicU64,
@@ -918,6 +1284,7 @@ impl Metrics {
     fn new() -> Self {
         Self {
             responses: Mutex::default(),
+            play_budget_rejections: AtomicU64::default(),
             started: Instant::now(),
             last_progress: AtomicU64::default(),
         }
@@ -964,11 +1331,14 @@ impl Metrics {
         let responses = self.responses.lock().expect("metrics counters lock");
         let requests: u64 = responses.values().sum();
         let errors: u64 = responses.range(500..600).map(|(_, count)| count).sum();
+        let rejected = self.play_budget_rejections.load(Ordering::Relaxed);
         let mut text = format!(
             "# TYPE attestation_broker_http_requests_total counter\n\
              attestation_broker_http_requests_total {requests}\n\
              # TYPE attestation_broker_http_5xx_total counter\n\
              attestation_broker_http_5xx_total {errors}\n\
+             # TYPE attestation_broker_play_decode_budget_rejections_total counter\n\
+             attestation_broker_play_decode_budget_rejections_total {rejected}\n\
              # TYPE attestation_broker_deletion_backlog gauge\n\
              attestation_broker_deletion_backlog {backlog}\n\
              # TYPE attestation_broker_deletion_sla_breaches gauge\n\
@@ -1042,19 +1412,23 @@ async fn serve(
     deny_rules: Arc<DenyRules>,
     forward_slots: Arc<ForwardSlots>,
     peer: SocketAddr,
-    client_ip_header: Option<Arc<str>>,
+    client_ip_header: Option<http::HeaderName>,
     metrics: &Metrics,
 ) -> Result<hyper::Response<Body>, std::convert::Infallible> {
     use http_body_util::BodyExt;
     let (parts, body) = req.into_parts();
     let method = parts.method.as_str();
     let path = parts.uri.path();
-    // The last header line: a proxy that adds its own line puts it last.
-    let forwarded = client_ip_header
-        .as_deref()
-        .and_then(|name| parts.headers.get_all(name).iter().next_back())
-        .and_then(|value| value.to_str().ok());
-    let caller = client_ip(peer.ip(), forwarded);
+    // Local scrapes and direct operator requests need no proxy. Never ignore
+    // a supplied client address on admin routes: both addresses must be local.
+    let trusted = client_ip_header.as_ref().filter(|name| {
+        method == "POST"
+            && (!matches!(path, APPLY_DENY_RULE | RETRACT_DENY_RULE)
+                || parts.headers.contains_key(*name))
+    });
+    let Some(caller) = client_ip(peer.ip(), &parts.headers, trusted) else {
+        return json_reply(400, &serde_json::json!({"error": "invalid client IP"}));
+    };
     let forward_permit = if method == "POST" && path == "/v1/diagnostics/forward" {
         match forward_slots.try_acquire(caller) {
             Some(permit) => Some(Arc::new(permit)),
@@ -1109,7 +1483,7 @@ async fn serve(
 }
 
 fn open_state(data_dir: &std::path::Path) -> Result<(DeletionQueue, FileReportSink), String> {
-    // The deletion queue's writer lock also protects the report store.
+    // The deletion queue's writer lock also protects reports and Play quotas.
     let queue = DeletionQueue::open(data_dir.join(DELETION_QUEUE_FILENAME))
         .map_err(|err| format!("deletion queue unreadable: {err}"))?;
     let mut sink = FileReportSink::open(data_dir.join("reports.json"))
@@ -1169,7 +1543,11 @@ async fn main() -> ExitCode {
             ))
             .timeout(std::time::Duration::from_secs(UPSTREAM_TIMEOUT_SECS))
     };
-    let client = match http_client::build(configure_client) {
+    let client = match http_client::build(|builder| {
+        configure_client(builder)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+    }) {
         Ok(client) => client,
         Err(err) => {
             let err = http_client::error_chain(&err);
@@ -1179,15 +1557,31 @@ async fn main() -> ExitCode {
     };
     // A missing platform credential disables that attest route (503); the
     // other routes keep serving.
-    let steam = secrets.steam_api_key().map(|api_key| ReqwestSteamApi {
-        client: client.clone(),
-        api_key,
-        app_id: args.steam_app_id,
-    });
-    if steam.is_none() {
+    let app_ids = match (args.steam_app_ids, args.steam_app_id) {
+        (Some(ids), None) => ids.0,
+        (None, Some(id)) => vec![id.get()],
+        _ => return ExitCode::from(2),
+    };
+    let steam = |app_id| {
+        secrets.steam_api_key().map(|api_key| ReqwestSteamApi {
+            client: client.clone(),
+            api_key,
+            app_id,
+        })
+    };
+    if secrets.steam_api_key.is_none() {
         eprintln!("note: STEAM_WEB_API_KEY(_FILE) unset; /v1/attest/steam disabled");
     }
-    let play = play_client(&client);
+    let data_dir = PathBuf::from(&args.data_dir);
+    let metrics = Arc::new(Metrics::new());
+    let play = play_client(&client).map(|api| {
+        BudgetedPlay::new(
+            api,
+            args.play_integrity_max_daily_decodes,
+            &data_dir,
+            metrics.clone(),
+        )
+    });
     let configure_detritus =
         |builder| configure_client(builder).redirect(reqwest::redirect::Policy::none());
     let (Ok(client), Ok(grpc)) = (
@@ -1216,7 +1610,7 @@ async fn main() -> ExitCode {
         },
     };
     let mut config = BrokerConfig::new(
-        args.steam_app_id,
+        app_ids[0],
         args.detritus_url,
         AttestationPolicy::new(args.play_package, args.play_age_hash_domain),
         args.diagnostics_namespace,
@@ -1225,11 +1619,41 @@ async fn main() -> ExitCode {
     config.token_ttl_secs = args.token_ttl_secs;
     config.public_bind = args.bind.clone();
     config.play_adult_sources = play_adult_sources;
-    let broker = match Broker::new(config, &secrets, steam, detritus) {
-        Ok(broker) => Arc::new(tokio::sync::Mutex::new(match play {
-            Some(play) => broker.with_play(play),
-            None => broker,
-        })),
+    let (mut queue, sink) = match open_state(&data_dir) {
+        Ok(state) => state,
+        Err(err) => {
+            eprintln!("refusing to serve: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let build_brokers = || -> Result<_, BrokerError> {
+        let primary = Broker::new(
+            config.clone(),
+            &secrets,
+            steam(app_ids[0]),
+            detritus.clone(),
+        )?;
+        let play = play.and_then(|api| {
+            let secret = secrets.token_hmac_key.as_deref()?;
+            let now = platform_attestation::SystemClock.now_secs();
+            match PlayLimits::open(&data_dir, secret, now) {
+                Ok(limits) => Some((api, limits)),
+                Err(err) => {
+                    eprintln!("warning: Play rate limits unreadable: {err}; Play disabled");
+                    None
+                }
+            }
+        });
+        let mut brokers = Brokers::new(app_ids[0], primary, play);
+        for &id in &app_ids[1..] {
+            config.steam_app_id = id;
+            let app = Broker::new(config.clone(), &secrets, steam(id), detritus.clone())?;
+            brokers.apps.push((id, tokio::sync::Mutex::new(app)));
+        }
+        Ok(brokers)
+    };
+    let broker = match build_brokers() {
+        Ok(broker) => Arc::new(broker),
         Err(err) => {
             eprintln!("refusing to serve: {err}");
             return ExitCode::from(2);
@@ -1242,7 +1666,6 @@ async fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let data_dir = PathBuf::from(&args.data_dir);
     let token_verifier = broker.lock().await.token_verifier();
     let deny_rules = match ReviewedDenyRulesStore::open(data_dir.join("reviewed_deny_rules.json"))
         .and_then(|store| {
@@ -1251,13 +1674,6 @@ async fn main() -> ExitCode {
         Ok(deny_rules) => Arc::new(deny_rules),
         Err(err) => {
             eprintln!("refusing to serve: reviewed deny-rule store unreadable: {err}");
-            return ExitCode::from(2);
-        }
-    };
-    let (mut queue, sink) = match open_state(&data_dir) {
-        Ok(state) => state,
-        Err(err) => {
-            eprintln!("refusing to serve: {err}");
             return ExitCode::from(2);
         }
     };
@@ -1284,7 +1700,6 @@ async fn main() -> ExitCode {
     });
     let executor_queue = queue.clone();
     let executor_detritus = broker.lock().await.detritus_client();
-    let metrics = Arc::new(Metrics::new());
     let executor_metrics = metrics.clone();
     let mut executor = tokio::spawn(async move {
         let mut interval =
@@ -1304,7 +1719,7 @@ async fn main() -> ExitCode {
             }
         }
     });
-    let client_ip_header: Option<Arc<str>> = args.client_ip_header.as_deref().map(Arc::from);
+    let client_ip_header = args.client_ip_header;
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let forward_slots = Arc::new(ForwardSlots::new());
     loop {
@@ -1451,20 +1866,56 @@ mod tests {
 
     impl Routes {
         fn new(url: String) -> Self {
-            let detritus = ReqwestDetritus {
+            Self::with_detritus(Self::detritus(url))
+        }
+
+        fn detritus(url: String) -> ReqwestDetritus {
+            ReqwestDetritus {
                 client: http_client::client().unwrap(),
                 grpc: http_client::build(reqwest::ClientBuilder::http2_prior_knowledge).unwrap(),
                 purge_url: format!("{url}/v1/admin/purge-source"),
-                url: url.clone(),
+                url,
                 bearer: "test-detritus".into(),
                 project: PROJECT.into(),
-            };
-            Self::with_detritus(detritus)
+            }
         }
 
         fn with_detritus(detritus: ReqwestDetritus) -> Self {
+            Self::build(
+                detritus,
+                None::<CountingGoogle>,
+                0,
+                tempfile::tempdir().unwrap(),
+                0,
+            )
+        }
+
+        fn with_play(api: impl PlayIntegrityApi + Send + Sync + 'static, max: u32) -> Self {
+            Self::build(
+                Self::detritus("http://127.0.0.1:9".into()),
+                Some(api),
+                max,
+                tempfile::tempdir().unwrap(),
+                0,
+            )
+        }
+
+        fn build(
+            detritus: ReqwestDetritus,
+            play: Option<impl PlayIntegrityApi + Send + Sync + 'static>,
+            max: u32,
+            dir: tempfile::TempDir,
+            now: u64,
+        ) -> Self {
             let url = detritus.url.clone();
-            let dir = tempfile::tempdir().unwrap();
+            let metrics = Arc::new(Metrics::new());
+            let queue = DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap();
+            let play = play.map(|api| {
+                (
+                    BudgetedPlay::new(api, max, dir.path(), metrics.clone()),
+                    PlayLimits::open(dir.path(), TEST_HMAC_KEY, now).unwrap(),
+                )
+            });
             let secrets = EnvSecrets {
                 steam_api_key: None,
                 token_hmac_key: Some(TEST_HMAC_KEY.to_vec()),
@@ -1481,15 +1932,13 @@ mod tests {
                 .unwrap(),
             );
             Self {
-                broker: Arc::new(tokio::sync::Mutex::new(broker)),
+                broker: Arc::new(Brokers::new(1, broker, play)),
                 sink: Arc::new(tokio::sync::Mutex::new(
                     FileReportSink::open(dir.path().join("reports.json")).unwrap(),
                 )),
-                queue: Arc::new(Mutex::new(
-                    DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).unwrap(),
-                )),
+                queue: Arc::new(Mutex::new(queue)),
                 deny_rules,
-                metrics: Arc::new(Metrics::new()),
+                metrics,
                 _dir: dir,
             }
         }
@@ -2005,20 +2454,304 @@ dump
     }
 
     #[test]
-    fn client_ip_is_the_peer_unless_the_trusted_header_names_one() {
-        let peer = ip("10.0.0.1");
-        assert_eq!(client_ip(peer, None), peer);
-        // The proxy appends the address it saw; earlier entries are the
-        // client's own claims.
+    fn steam_ids_require_nonempty_distinct_positive_u32s() {
         assert_eq!(
-            client_ip(peer, Some("203.0.113.9, 198.51.100.7")),
-            ip("198.51.100.7")
+            steam_app_ids("4361970, 4377140").unwrap().0,
+            [4361970, 4377140]
+        );
+        for raw in [
+            "",
+            " ",
+            "0",
+            "1,",
+            ",1",
+            "1,,2",
+            "1,1",
+            "-1",
+            "+1",
+            "a",
+            "4294967296",
+        ] {
+            assert!(steam_app_ids(raw).is_err(), "{raw:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn steam_tickets_are_verified_against_their_own_allowed_app() {
+        use attestation_broker::{FakeDetritus, FakeSteamApi};
+        let app = |id, reported| {
+            let mut cfg = config("http://127.0.0.1:9".into());
+            cfg.steam_app_id = id;
+            let secrets = EnvSecrets {
+                steam_api_key: None,
+                token_hmac_key: Some(TEST_HMAC_KEY.to_vec()),
+                detritus_bearer: Some("test".into()),
+            };
+            let api = FakeSteamApi {
+                response: Ok(json!({"result":"OK","appid":reported,"steamid":"123"}).to_string()),
+            };
+            Broker::new(cfg, &secrets, api, FakeDetritus::default()).unwrap()
+        };
+        let ticket = SteamTicket {
+            bytes: vec![1, 2, 3],
+            identity_hint: None,
+        };
+        let now = platform_attestation::SystemClock;
+        for reported in [4361970, 4377140, 999] {
+            let mut brokers = Brokers::new(
+                4361970,
+                app(4361970, reported),
+                None::<(CountingGoogle, PlayLimits)>,
+            );
+            brokers
+                .apps
+                .push((4377140, tokio::sync::Mutex::new(app(4377140, reported))));
+            let result = brokers
+                .attest_steam(&ticket, &json!({"app_id":999}), &now)
+                .await;
+            assert!(matches!(result, Err(BrokerError::WrongApp)));
+            let result = brokers.attest_steam(&ticket, &json!({}), &now).await;
+            if reported == 999 {
+                assert!(matches!(result, Err(BrokerError::WrongApp)));
+            } else {
+                let grant = result.unwrap();
+                brokers
+                    .lock()
+                    .await
+                    .token_verifier()
+                    .authorize_deny_rules(&grant.token, &now)
+                    .unwrap();
+                let replay = brokers
+                    .attest_steam(&ticket, &json!({"app_id": reported}), &now)
+                    .await;
+                assert!(matches!(replay, Err(BrokerError::Replayed)));
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_single_bare_ip_from_the_configured_local_proxy_is_trusted() {
+        let peer = ip("127.0.0.1");
+        let name = http::HeaderName::from_static("x-proxy-client-ip");
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "198.51.100.7".parse().unwrap());
+        assert_eq!(client_ip(peer, &headers, None), Some(peer));
+        assert_eq!(client_ip(peer, &headers, Some(&name)), None);
+        for value in [
+            "",
+            "invalid",
+            "192.0.2.1:80",
+            "192.0.2.1, 192.0.2.2",
+            "[::1]",
+        ] {
+            headers.insert(&name, value.parse().unwrap());
+            assert_eq!(client_ip(peer, &headers, Some(&name)), None);
+        }
+        headers.insert(&name, "2001:db8::1".parse().unwrap());
+        assert_eq!(
+            client_ip(peer, &headers, Some(&name)),
+            Some(ip("2001:db8::1"))
+        );
+        assert_eq!(client_ip(ip("192.0.2.1"), &headers, Some(&name)), None);
+        headers.append(&name, "192.0.2.2".parse().unwrap());
+        assert_eq!(client_ip(peer, &headers, Some(&name)), None);
+    }
+
+    #[derive(Clone, Default)]
+    struct CountingGoogle(Arc<AtomicU64>);
+
+    impl PlayIntegrityApi for CountingGoogle {
+        fn decode_integrity_token(&self, _: &str, _: &str, _: u64) -> Result<String, BrokerError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(BrokerError::Upstream("decode failed".into()))
+        }
+    }
+
+    const CALLER: &str = "198.51.100.7";
+
+    async fn play_body(routes: &Routes, caller: &str, now: u64) -> Value {
+        let (status, issued) = routes.post_at(PLAY_NONCE, caller, &json!({}), now).await;
+        assert_eq!(status, 200);
+        json!({
+            "token": URL_SAFE_NO_PAD.encode([7; 256]),
+            "claim": "status=NOT_SHARED;lower=;upper=;source=;change=",
+            "nonce": issued["nonce"]
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_fresh_owned_nonces_and_well_formed_tokens_reach_google_once() {
+        let google = CountingGoogle::default();
+        let routes = Routes::with_play(google.clone(), 1);
+        let body = play_body(&routes, CALLER, 1000).await;
+        let mut bad = body.clone();
+        bad["nonce"] = json!("unknown");
+        assert_eq!(routes.post_at(PLAY_ATTEST, CALLER, &bad, 1000).await.0, 409);
+        assert_eq!(
+            routes
+                .post_at(PLAY_ATTEST, "198.51.100.8", &body, 1000)
+                .await
+                .0,
+            409
+        );
+        bad = body.clone();
+        bad["token"] = json!("!".repeat(256));
+        assert_eq!(routes.post_at(PLAY_ATTEST, CALLER, &bad, 1000).await.0, 400);
+        assert_eq!(google.0.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            routes.post_at(PLAY_ATTEST, CALLER, &body, 1000).await.0,
+            502
         );
         assert_eq!(
-            client_ip(peer, Some("198.51.100.7:4711")),
-            ip("198.51.100.7")
+            routes.post_at(PLAY_ATTEST, CALLER, &body, 1000).await.0,
+            409
         );
-        assert_eq!(client_ip(peer, Some("not-an-address")), peer);
+        let expired = play_body(&routes, CALLER, 2000).await;
+        let expiry = 2000 + PLAY_NONCE_TTL_SECS;
+        let status = routes
+            .post_at(PLAY_ATTEST, CALLER, &expired, expiry)
+            .await
+            .0;
+        assert!(matches!(status, 401 | 409));
+        assert_eq!(google.0.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            routes
+                .metrics
+                .play_budget_rejections
+                .load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trusted_ip_keys_both_play_limits_even_when_forwarded_for_changes() {
+        let routes = Routes::with_play(CountingGoogle::default(), 10);
+        let send = |path: &str, ip: &str, forwarded: &str| {
+            let req = hyper::Request::post(path)
+                .header("X-Proxy-Client-IP", ip)
+                .header("X-Forwarded-For", forwarded)
+                .body(Body::new("{}".into()))
+                .unwrap();
+            serve(
+                req,
+                routes.broker.clone(),
+                routes.sink.clone(),
+                routes.queue.clone(),
+                routes.deny_rules.clone(),
+                Arc::new(ForwardSlots::new()),
+                "127.0.0.1:4567".parse().unwrap(),
+                Some("X-Proxy-Client-IP".parse().unwrap()),
+                &routes.metrics,
+            )
+        };
+        for (path, status) in [(PLAY_NONCE, 200), (PLAY_ATTEST, 400)] {
+            for n in 1..=4 {
+                let reply = send(path, CALLER, &format!("203.0.113.{n}")).await.unwrap();
+                assert_eq!(reply.status(), status);
+            }
+            assert_eq!(
+                send(path, "::ffff:198.51.100.7", "203.0.113.5")
+                    .await
+                    .unwrap()
+                    .status(),
+                429
+            );
+            assert_eq!(
+                send(path, "198.51.100.8", CALLER).await.unwrap().status(),
+                status
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn play_windows_survive_broker_restart_and_expire_per_attempt() {
+        let paths = [(PLAY_NONCE, 200), (PLAY_ATTEST, 400)];
+        let dir = {
+            let routes = Routes::with_play(CountingGoogle::default(), 10);
+            for (path, status) in paths {
+                for at in [1000, 1001, 1002, 1003] {
+                    assert_eq!(routes.post_at(path, CALLER, &json!({}), at).await.0, status);
+                }
+            }
+            routes._dir
+        };
+        let journal = dir.path().join("play-attempts.jsonl");
+        assert!(!std::fs::read_to_string(&journal).unwrap().contains(CALLER));
+        let routes = Routes::build(
+            Routes::detritus("http://127.0.0.1:9".into()),
+            Some(CountingGoogle::default()),
+            10,
+            dir,
+            1599,
+        );
+        for (path, status) in paths {
+            let post = |at| routes.post_at(path, "::ffff:198.51.100.7", &Value::Null, at);
+            assert_eq!(post(1599).await.0, 429);
+            assert_eq!(post(1600).await.0, status);
+            assert_eq!(post(1600).await.0, 429);
+            assert_eq!(post(1601).await.0, status);
+        }
+    }
+
+    #[test]
+    fn corrupt_play_journal_does_not_reset_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("play-attempts.jsonl"), b"[").unwrap();
+        assert!(matches!(
+            PlayLimits::open(dir.path(), TEST_HMAC_KEY, 1000),
+            Err(BrokerError::Storage)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daily_decode_cap_counts_failures_across_ips_and_restarts_then_resets_at_utc_midnight()
+    {
+        let google = CountingGoogle::default();
+        let routes = Routes::with_play(google.clone(), 1);
+        let body = play_body(&routes, CALLER, 86_399).await;
+        assert_eq!(
+            routes.post_at(PLAY_ATTEST, CALLER, &body, 86_399).await.0,
+            502
+        );
+        let other = "203.0.113.9";
+        let body = play_body(&routes, other, 86_399).await;
+        assert_eq!(
+            routes.post_at(PLAY_ATTEST, other, &body, 86_399).await.0,
+            429
+        );
+        assert!(
+            routes
+                .metrics
+                .render(0, 0)
+                .contains("attestation_broker_play_decode_budget_rejections_total 1\n")
+        );
+        let reopened = BudgetedPlay::new(
+            google.clone(),
+            1,
+            routes._dir.path(),
+            routes.metrics.clone(),
+        );
+        assert_eq!(reopened.reserve(86_399), Err(BrokerError::RateLimited));
+        assert_eq!(google.0.load(Ordering::Relaxed), 1);
+        let body = play_body(&routes, other, 86_400).await;
+        assert_eq!(
+            routes.post_at(PLAY_ATTEST, other, &body, 86_400).await.0,
+            502
+        );
+        assert_eq!(google.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn malformed_or_oversized_tokens_are_not_decode_candidates() {
+        for token in [
+            "",
+            "short",
+            &"a".repeat(16_385),
+            &"a.".repeat(256),
+            &" ".repeat(128),
+        ] {
+            assert!(!play_token_shape(token));
+        }
     }
 
     /// Google decode that blocks until the test releases it.
@@ -2044,77 +2777,19 @@ dump
     async fn a_stalled_google_decode_does_not_hold_the_broker() {
         let (entered_tx, entered_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::channel();
-        let secrets = EnvSecrets {
-            steam_api_key: None,
-            token_hmac_key: Some(b"test-hmac-key".to_vec()),
-            detritus_bearer: Some("bearer".to_string()),
+        let google = StalledGoogle {
+            entered: entered_tx,
+            release: Mutex::new(release_rx),
         };
-        let detritus = ReqwestDetritus {
-            client: http_client::client().unwrap(),
-            grpc: http_client::build(reqwest::ClientBuilder::http2_prior_knowledge).unwrap(),
-            url: "http://127.0.0.1:9".to_string(),
-            purge_url: "http://127.0.0.1:9/v1/admin/purge-source".to_string(),
-            bearer: "bearer".to_string(),
-            project: PROJECT.into(),
-        };
-        let config = config("http://127.0.0.1:9".into());
-        let broker = Broker::new(config, &secrets, None::<ReqwestSteamApi>, detritus)
-            .expect("secrets complete")
-            .with_play(StalledGoogle {
-                entered: entered_tx,
-                release: Mutex::new(release_rx),
-            });
-        let dir = tempfile::tempdir().unwrap();
-        let deny_rules = Arc::new(
-            DenyRules::new(
-                ReviewedDenyRulesStore::open(dir.path().join("reviewed_deny_rules.json")).unwrap(),
-                broker.token_verifier(),
-                None,
-            )
-            .unwrap(),
-        );
-        let broker: SharedBroker = Arc::new(tokio::sync::Mutex::new(broker));
-        let sink = Arc::new(tokio::sync::Mutex::new(
-            FileReportSink::open(dir.path().join("reports.json")).expect("empty sink"),
-        ));
-        let queue = Arc::new(Mutex::new(
-            DeletionQueue::open(dir.path().join(DELETION_QUEUE_FILENAME)).expect("empty queue"),
-        ));
-        let call = |path: &'static str, body: String| {
-            let (broker, sink, queue, deny_rules) = (
-                broker.clone(),
-                sink.clone(),
-                queue.clone(),
-                deny_rules.clone(),
-            );
-            async move {
-                let headers = hyper::HeaderMap::new();
-                let (status, value) = route(
-                    broker,
-                    sink,
-                    queue,
-                    &deny_rules,
-                    ip("198.51.100.7"),
-                    ip("198.51.100.7"),
-                    "POST",
-                    path,
-                    &headers,
-                    &body,
-                    None,
-                )
-                .await;
-                let value = match value {
-                    RouteBody::Owned(value) => value,
-                    RouteBody::Published(bytes) => serde_json::from_slice(&bytes).unwrap(),
-                };
-                (status, value)
-            }
-        };
-
-        let (status, issued) = call("/v1/attest/play/nonce", "{}".to_string()).await;
-        assert_eq!(status, 200);
-        let body = serde_json::json!({"token": "t", "claim": "c", "nonce": issued["nonce"]});
-        let attest = tokio::spawn(call("/v1/attest/play", body.to_string()));
+        let routes = Arc::new(Routes::with_play(google, 10));
+        let body = play_body(
+            &routes,
+            CALLER,
+            platform_attestation::SystemClock.now_secs(),
+        )
+        .await;
+        let concurrent = routes.clone();
+        let attest = tokio::spawn(async move { concurrent.post(PLAY_ATTEST, CALLER, &body).await });
         tokio::task::spawn_blocking(move || entered_rx.recv())
             .await
             .expect("join")
@@ -2123,7 +2798,7 @@ dump
         // Google is stalled mid-decode: every other route still gets the broker.
         let (status, _) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            call("/v1/attest/play/nonce", "{}".to_string()),
+            routes.post(PLAY_NONCE, CALLER, &json!({})),
         )
         .await
         .expect("the broker lock is free while Google stalls");
