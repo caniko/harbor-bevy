@@ -21,7 +21,7 @@ mod swarm;
 use futures::StreamExt;
 use libp2p::{Multiaddr, PeerId, Swarm, identity::Keypair, request_response, swarm::SwarmEvent};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use swarm::{ClientBehaviour, ClientBehaviourEvent};
 use thespan_rendezvous_proto::{
@@ -29,6 +29,7 @@ use thespan_rendezvous_proto::{
     RegisterRequest, UnregisterRequest,
 };
 use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 #[derive(Debug, thiserror::Error)]
@@ -66,9 +67,65 @@ impl ClientConfig {
     }
 }
 
+type Reply = oneshot::Receiver<Result<Frame, ClientError>>;
+
+// The relay reuses the registration ID when replacing a signer + namespace.
+// Only this client's generation distinguishes successive owners of that key.
+struct Registration {
+    cmd_tx: mpsc::Sender<Command>,
+    keypair: Keypair,
+    peer: PeerId,
+    namespace: Namespace,
+    generation: u64,
+    ttl_secs: u32,
+    expires: Option<Instant>,
+}
+
+impl Registration {
+    async fn grant(&mut self, reply: Reply, sent: Instant) -> Result<Duration, ClientError> {
+        match reply.await.map_err(|_| ClientError::Shutdown)?? {
+            Frame::RegisterAck(ack) => {
+                self.ttl_secs = ack.granted_ttl_secs;
+                let ttl = Duration::from_secs(self.ttl_secs.into());
+                // The relay starts the lease before its acknowledgement arrives.
+                self.expires = Some(sent + ttl);
+                Ok(ttl)
+            }
+            Frame::Error(e) => Err(ClientError::Server(e.code, e.detail)),
+            _ => Err(ClientError::Protocol("expected RegisterAck")),
+        }
+    }
+
+    async fn heartbeat(&mut self) -> Result<(), ClientError> {
+        let req = HeartbeatRequest {
+            namespace: self.namespace.clone(),
+            ttl_secs: self.ttl_secs,
+        };
+        let env = sign::seal(&self.keypair, &req)?;
+        let sent = Instant::now();
+        let reply = Client::request(&self.cmd_tx, self.peer, Frame::Heartbeat(env)).await?;
+        self.grant(reply, sent).await?;
+        debug!("heartbeat ok");
+        Ok(())
+    }
+
+    async fn withdraw(&mut self) -> Result<(), ClientError> {
+        self.expires = None;
+        let req = UnregisterRequest {
+            namespace: self.namespace.clone(),
+        };
+        let env = sign::seal(&self.keypair, &req)?;
+        let reply = Client::request(&self.cmd_tx, self.peer, Frame::Unregister(env)).await?;
+        reply.await.map_err(|_| ClientError::Shutdown)??;
+        Ok(())
+    }
+}
+
 pub struct Client {
     cmd_tx: mpsc::Sender<Command>,
     keypair: Keypair,
+    registrations: Mutex<HashMap<(PeerId, Namespace), Weak<Mutex<Registration>>>>,
+    request_timeout: Duration,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -106,14 +163,43 @@ impl Client {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(64);
-        tokio::spawn(run_swarm(swarm, cmd_rx, config.request_timeout));
+        tokio::spawn(run_swarm(swarm, cmd_rx));
 
-        Ok(Self { cmd_tx, keypair })
+        Ok(Self {
+            cmd_tx,
+            keypair,
+            registrations: Mutex::default(),
+            request_timeout: config.request_timeout,
+        })
     }
 
-    async fn send(&self, peer: PeerId, frame: Frame) -> Result<Frame, ClientError> {
+    async fn registration(&self, peer: PeerId, namespace: &Namespace) -> Arc<Mutex<Registration>> {
+        let mut slots = self.registrations.lock().await;
+        slots.retain(|_, slot| slot.strong_count() > 0);
+        let slot = slots.entry((peer, namespace.clone())).or_default();
+        if let Some(active) = slot.upgrade() {
+            return active;
+        }
+        let active = Arc::new(Mutex::new(Registration {
+            cmd_tx: self.cmd_tx.clone(),
+            keypair: self.keypair.clone(),
+            peer,
+            namespace: namespace.clone(),
+            generation: 0,
+            ttl_secs: 0,
+            expires: None,
+        }));
+        *slot = Arc::downgrade(&active);
+        active
+    }
+
+    async fn request(
+        cmd_tx: &mpsc::Sender<Command>,
+        peer: PeerId,
+        frame: Frame,
+    ) -> Result<Reply, ClientError> {
         let (tx, rx) = oneshot::channel();
-        self.cmd_tx
+        cmd_tx
             .send(Command::Send {
                 peer,
                 frame,
@@ -121,7 +207,19 @@ impl Client {
             })
             .await
             .map_err(|_| ClientError::Shutdown)?;
-        rx.await.map_err(|_| ClientError::Shutdown)?
+        Ok(rx)
+    }
+
+    // A caller timeout does not cancel a request already handed to libp2p.
+    // Mutations keep their key locked until the swarm replies or fails.
+    async fn response<T>(
+        &self,
+        rx: oneshot::Receiver<Result<T, ClientError>>,
+    ) -> Result<T, ClientError> {
+        tokio::time::timeout(self.request_timeout, rx)
+            .await
+            .map_err(|_| ClientError::Timeout)?
+            .map_err(|_| ClientError::Shutdown)?
     }
 
     async fn any_peer(&self) -> Result<PeerId, ClientError> {
@@ -134,7 +232,9 @@ impl Client {
     }
 
     /// Announce the local peer in `namespace`. The returned [`Announcement`]
-    /// owns a heartbeat task; drop it to unregister.
+    /// owns a heartbeat task; drop it to unregister. A successful replacement
+    /// on this client at the same relay supersedes the earlier handle. Reuse
+    /// one client per signing identity; separate clients cannot coordinate drops.
     pub async fn announce(
         &self,
         namespace: Namespace,
@@ -143,25 +243,58 @@ impl Client {
         ttl: Duration,
     ) -> Result<Announcement, ClientError> {
         let peer = self.any_peer().await?;
+        let registration = self.registration(peer, &namespace).await;
+        let mut active = Arc::clone(&registration).lock_owned().await;
+
+        // A slow rejection must not starve a renewal due during the replacement.
+        // Refresh a short lease first, retaining the lock even on cancellation.
+        if let Some(expires) = active.expires
+            && expires.saturating_duration_since(Instant::now()) <= self.request_timeout
+        {
+            active = tokio::spawn(async move {
+                if let Err(e) = active.heartbeat().await {
+                    warn!(?e, "pre-replacement heartbeat failed");
+                }
+                active
+            })
+            .await
+            .map_err(|_| ClientError::Shutdown)?;
+        }
+
+        // Sign only after waiting for previous mutations: envelopes expire.
         let req = RegisterRequest {
-            namespace: namespace.clone(),
+            namespace,
             ticket,
             ttl_secs: ttl.as_secs() as u32,
             metadata,
         };
         let env = sign::seal(&self.keypair, &req)?;
-        let resp = self.send(peer, Frame::Register(env)).await?;
-        match resp {
-            Frame::RegisterAck(_) => Ok(Announcement::spawn(
-                self.cmd_tx.clone(),
-                self.keypair.clone(),
-                peer,
-                namespace,
-                ttl,
-            )),
-            Frame::Error(e) => Err(ClientError::Server(e.code, e.detail)),
-            _ => Err(ClientError::Protocol("expected RegisterAck")),
-        }
+        let sent = Instant::now();
+        let reply = Self::request(&self.cmd_tx, peer, Frame::Register(env)).await?;
+
+        // Once dispatched, finish the transfer even if the caller goes away.
+        // In that case drop_rx closes and withdraws only if still current.
+        let (ready, registered) = oneshot::channel();
+        let (drop_tx, drop_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let ttl = match active.grant(reply, sent).await {
+                Ok(ttl) => ttl,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            active.generation = active.generation.wrapping_add(1);
+            let generation = active.generation;
+            drop(active);
+            let _ = ready.send(Ok(()));
+            Announcement::maintain(registration, generation, ttl, drop_rx).await;
+        });
+        self.response(registered).await?;
+        Ok(Announcement {
+            _heartbeat: task,
+            _drop_tx: drop_tx,
+        })
     }
 
     pub async fn discover(&self, namespace: Namespace) -> Result<Vec<LobbyEntry>, ClientError> {
@@ -174,7 +307,8 @@ impl Client {
                 cursor: cursor.clone(),
                 limit: 64,
             };
-            let resp = self.send(peer, Frame::Discover(req)).await?;
+            let reply = Self::request(&self.cmd_tx, peer, Frame::Discover(req)).await?;
+            let resp = self.response(reply).await?;
             match resp {
                 Frame::DiscoverResponse(r) => {
                     all.extend(r.entries);
@@ -224,62 +358,40 @@ pub struct Announcement {
 }
 
 impl Announcement {
-    fn spawn(
-        cmd_tx: mpsc::Sender<Command>,
-        keypair: Keypair,
-        peer: PeerId,
-        namespace: Namespace,
+    async fn maintain(
+        registration: Arc<Mutex<Registration>>,
+        generation: u64,
         ttl: Duration,
-    ) -> Self {
-        let (drop_tx, mut drop_rx) = oneshot::channel::<()>();
+        mut drop_rx: oneshot::Receiver<()>,
+    ) {
         // Heartbeat at half-TTL to comfortably stay before expiry.
-        let interval = ttl / 2;
-        let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(interval.max(Duration::from_secs(5)));
-            tick.tick().await; // skip immediate
-            loop {
-                tokio::select! {
-                    _ = &mut drop_rx => {
-                        let req = UnregisterRequest { namespace: namespace.clone() };
-                        if let Ok(env) = sign::seal(&keypair, &req) {
-                            let (tx, _rx) = oneshot::channel();
-                            let _ = cmd_tx.send(Command::Send { peer, frame: Frame::Unregister(env), respond: tx }).await;
-                        }
-                        return;
-                    }
-                    _ = tick.tick() => {
-                        let req = HeartbeatRequest { namespace: namespace.clone(), ttl_secs: ttl.as_secs() as u32 };
-                        let Ok(env) = sign::seal(&keypair, &req) else { continue };
-                        let (tx, rx) = oneshot::channel();
-                        if cmd_tx.send(Command::Send { peer, frame: Frame::Heartbeat(env), respond: tx }).await.is_err() {
-                            return;
-                        }
-                        match rx.await {
-                            Ok(Ok(Frame::RegisterAck(_))) => debug!("heartbeat ok"),
-                            Ok(Ok(Frame::Error(e))) => warn!(?e, "heartbeat refused"),
-                            Ok(Err(e)) => warn!(?e, "heartbeat send err"),
-                            _ => {}
-                        }
-                    }
-                }
+        let interval = (ttl / 2).max(Duration::from_millis(500));
+        let mut tick = tokio::time::interval_at(Instant::now() + interval, interval);
+        loop {
+            let withdrawing = tokio::select! {
+                biased;
+                _ = &mut drop_rx => true,
+                _ = tick.tick() => false,
+            };
+            let mut active = registration.lock().await;
+            if active.generation != generation {
+                return;
             }
-        });
-        Self {
-            _heartbeat: task,
-            _drop_tx: drop_tx,
+            if withdrawing {
+                let _ = active.withdraw().await;
+                return;
+            }
+            match active.heartbeat().await {
+                Err(ClientError::Shutdown) => return,
+                Err(e) => warn!(?e, "heartbeat failed"),
+                Ok(()) => {}
+            }
         }
     }
 }
 
-async fn run_swarm(
-    mut swarm: Swarm<ClientBehaviour>,
-    mut cmd_rx: mpsc::Receiver<Command>,
-    request_timeout: Duration,
-) {
-    /// Maps an outbound `request_response` `request_id` → caller.
-    type Pending =
-        HashMap<request_response::OutboundRequestId, oneshot::Sender<Result<Frame, ClientError>>>;
-    let pending: Arc<Mutex<Pending>> = Arc::new(Mutex::new(HashMap::new()));
+async fn run_swarm(mut swarm: Swarm<ClientBehaviour>, mut cmd_rx: mpsc::Receiver<Command>) {
+    let mut pending = HashMap::new();
     let mut waiters_for_peer: Vec<oneshot::Sender<PeerId>> = Vec::new();
 
     loop {
@@ -289,15 +401,7 @@ async fn run_swarm(
                 match cmd {
                     Command::Send { peer, frame, respond } => {
                         let id = swarm.behaviour_mut().rendezvous.send_request(&peer, frame);
-                        let pending_clone = Arc::clone(&pending);
-                        // Insert + spawn timeout sentinel.
-                        pending.lock().await.insert(id, respond);
-                        tokio::spawn(async move {
-                            tokio::time::sleep(request_timeout).await;
-                            if let Some(tx) = pending_clone.lock().await.remove(&id) {
-                                let _ = tx.send(Err(ClientError::Timeout));
-                            }
-                        });
+                        pending.insert(id, respond);
                     }
                     Command::AnyPeer { respond } => {
                         // TCP and QUIC can share a peer. The swarm tracks the
@@ -321,14 +425,14 @@ async fn run_swarm(
                         request_response::Event::Message { message, .. },
                     )) => {
                         if let request_response::Message::Response { request_id, response } = message
-                            && let Some(tx) = pending.lock().await.remove(&request_id) {
+                            && let Some(tx) = pending.remove(&request_id) {
                             let _ = tx.send(Ok(response));
                         }
                     }
                     SwarmEvent::Behaviour(ClientBehaviourEvent::Rendezvous(
                         request_response::Event::OutboundFailure { request_id, error, .. },
                     )) => {
-                        if let Some(tx) = pending.lock().await.remove(&request_id) {
+                        if let Some(tx) = pending.remove(&request_id) {
                             let _ = tx.send(Err(ClientError::Server(
                                 ErrorCode::Unavailable,
                                 format!("outbound failure: {error}"),
@@ -345,6 +449,193 @@ async fn run_swarm(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::{FutureExt, future::BoxFuture};
+    use thespan_rendezvous_proto::{PeerIdBytes, ProtoError, RegisterAck};
+
+    type Announcing<'a> = BoxFuture<'a, Result<Announcement, ClientError>>;
+
+    struct Relay {
+        peer: PeerId,
+        commands: mpsc::Receiver<Command>,
+    }
+
+    fn setup() -> (Client, Relay) {
+        let (cmd_tx, commands) = mpsc::channel(8);
+        let client = Client {
+            cmd_tx,
+            keypair: Keypair::generate_ed25519(),
+            registrations: Mutex::default(),
+            request_timeout: Duration::from_secs(5),
+        };
+        let relay = Relay {
+            peer: PeerId::random(),
+            commands,
+        };
+        (client, relay)
+    }
+
+    fn ack(granted_ttl_secs: u32) -> Frame {
+        // Upsert returns the same ID for both handles.
+        Frame::RegisterAck(RegisterAck {
+            granted_ttl_secs,
+            registration_id: 1,
+        })
+    }
+
+    impl Relay {
+        // Poll through peer selection so an empty queue proves the next
+        // mutation is blocked, not just that its task hasn't been scheduled.
+        fn begin<'a>(&mut self, client: &'a Client) -> Announcing<'a> {
+            let ticket = PeerTicket {
+                peer_id: PeerIdBytes(client.keypair.public().to_peer_id().to_bytes()),
+                addrs: vec![],
+                relay_hints: vec![],
+            };
+            let mut call = client
+                .announce(
+                    Namespace::new("lobby.public").unwrap(),
+                    ticket,
+                    vec![],
+                    Duration::from_secs(60),
+                )
+                .boxed();
+            assert!(call.as_mut().now_or_never().is_none());
+            let Command::AnyPeer { respond } = self.commands.try_recv().unwrap() else {
+                panic!("expected peer selection");
+            };
+            respond.send(self.peer).unwrap();
+            assert!(call.as_mut().now_or_never().is_none());
+            call
+        }
+
+        async fn receive(&mut self) -> Option<Command> {
+            tokio::time::timeout(Duration::from_secs(5), self.commands.recv())
+                .await
+                .expect("registration task stalled")
+        }
+
+        async fn mutation(&mut self) -> (Frame, oneshot::Sender<Result<Frame, ClientError>>) {
+            let Command::Send {
+                peer,
+                frame,
+                respond,
+            } = self.receive().await.unwrap()
+            else {
+                panic!("expected registration mutation");
+            };
+            assert_eq!(peer, self.peer);
+            (frame, respond)
+        }
+
+        async fn register(&mut self) -> oneshot::Sender<Result<Frame, ClientError>> {
+            let (frame, respond) = self.mutation().await;
+            assert!(matches!(frame, Frame::Register(_)));
+            respond
+        }
+
+        async fn unregister(&mut self) -> oneshot::Sender<Result<Frame, ClientError>> {
+            let (frame, respond) = self.mutation().await;
+            assert!(matches!(frame, Frame::Unregister(_)));
+            respond
+        }
+
+        async fn accept(&mut self, call: Announcing<'_>) -> Announcement {
+            let (result, ()) = tokio::join!(call, async {
+                self.register().await.send(Ok(ack(60))).unwrap();
+            });
+            result.unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn late_first_handle_cannot_withdraw_its_replacement() {
+        let (client, mut relay) = setup();
+        let first = relay.begin(&client);
+        let response = relay.register().await;
+        let second = relay.begin(&client);
+        assert!(relay.commands.is_empty());
+        response.send(Ok(ack(60))).unwrap();
+        // Leave A's caller unpolled until B has committed and returned.
+        let latest = relay.accept(second).await;
+        let old = first.await.unwrap();
+        drop(old._drop_tx);
+        tokio::select! {
+            result = old._heartbeat => result.unwrap(),
+            _ = relay.receive() => panic!("stale handle sent a mutation"),
+        }
+        assert!(relay.commands.is_empty());
+        drop(latest);
+        drop(client);
+        relay.unregister().await.send(Ok(ack(0))).unwrap();
+        assert!(relay.receive().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn replacement_waits_for_unregister_reply() {
+        let (client, mut relay) = setup();
+        let first = relay.begin(&client);
+        let old = relay.accept(first).await;
+        drop(old._drop_tx);
+        let withdrawal = relay.unregister().await;
+        let next = relay.begin(&client);
+        assert!(relay.commands.is_empty());
+        withdrawal.send(Ok(ack(0))).unwrap();
+        old._heartbeat.await.unwrap();
+        drop(relay.accept(next).await);
+        relay.unregister().await.send(Ok(ack(0))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_dispatched_call_does_not_release_its_key() {
+        let (client, mut relay) = setup();
+        let first = relay.begin(&client);
+        let response = relay.register().await;
+        drop(first);
+        let second = relay.begin(&client);
+        assert!(relay.commands.is_empty());
+        response.send(Ok(ack(60))).unwrap();
+        drop(relay.accept(second).await);
+        drop(client);
+        relay.unregister().await.send(Ok(ack(0))).unwrap();
+        assert!(relay.receive().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_preserves_the_previous_owner() {
+        let (client, mut relay) = setup();
+        let first = relay.begin(&client);
+        let old = relay.accept(first).await;
+        let second = relay.begin(&client);
+        drop(old);
+        drop(relay.register().await);
+        assert!(matches!(second.await, Err(ClientError::Shutdown)));
+        relay.unregister().await.send(Ok(ack(0))).unwrap();
+    }
+
+    #[tokio::test]
+    async fn short_grant_is_renewed_before_a_replacement_can_block_its_heartbeat() {
+        let (mut client, mut relay) = setup();
+        client.request_timeout = Duration::from_secs(10);
+        let first = relay.begin(&client);
+        relay.register().await.send(Ok(ack(6))).unwrap();
+        let old = first.await.unwrap();
+
+        let second = relay.begin(&client);
+        let (frame, renewal) = relay.mutation().await;
+        assert!(matches!(frame, Frame::Heartbeat(_)));
+        assert!(relay.commands.is_empty());
+        renewal.send(Ok(ack(6))).unwrap();
+        let (result, ()) = tokio::join!(second, async {
+            let refusal = Frame::Error(ProtoError::new(ErrorCode::Unavailable, "busy"));
+            relay.register().await.send(Ok(refusal)).unwrap();
+        });
+        assert!(matches!(
+            result,
+            Err(ClientError::Server(ErrorCode::Unavailable, _))
+        ));
+        drop(old);
+        relay.unregister().await.send(Ok(ack(0))).unwrap();
+    }
 
     #[tokio::test]
     async fn rendezvous_peer_survives_closing_one_of_two_transports() {
@@ -377,7 +668,7 @@ mod tests {
                 }
             }
             let (tx, rx) = mpsc::channel(1);
-            tokio::spawn(run_swarm(client, rx, Duration::from_secs(1)));
+            tokio::spawn(run_swarm(client, rx));
             let (respond, reply) = oneshot::channel();
             tx.send(Command::AnyPeer { respond }).await.unwrap();
             assert_eq!(reply.await.unwrap(), peer);
